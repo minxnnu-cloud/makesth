@@ -18,6 +18,8 @@ const CHANNEL_TYPE_PUBLIC_THREAD = 11;
 const READABLE_CHANNEL_TYPES = new Set([0, 5, 15]);
 const FLAG_SUPPRESS_EMBEDS = 1 << 2;
 const MAX_MESSAGE_CONTENT = 1950;
+const MAX_DISCORD_FILE_BYTES = 9_961_472; // 9.5 MiB safety cap under Discord's 10 MB free-server limit
+const MAX_ATTACHMENTS_PER_MSG = 10;
 
 const THEME_COLORS = {
   summary: 0x5865f2,
@@ -290,24 +292,196 @@ function buildAnchorEmbed(args, botLabel, targetPath) {
   };
 }
 
+// ---------------- Attachment Guard & Overflow Fallback ----------------
+
+function guessMimeType(filename) {
+  const ext = String(filename || "").toLowerCase().split(".").pop();
+  const map = {
+    md: "text/markdown; charset=utf-8",
+    txt: "text/plain; charset=utf-8",
+    csv: "text/csv; charset=utf-8",
+    json: "application/json; charset=utf-8",
+    py: "text/x-python; charset=utf-8",
+    js: "application/javascript; charset=utf-8",
+    html: "text/html; charset=utf-8",
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    webp: "image/webp",
+    gif: "image/gif",
+    svg: "image/svg+xml",
+    pdf: "application/pdf",
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    zip: "application/zip",
+  };
+  return map[ext] || "application/octet-stream";
+}
+
+function buildFileTooLargeResponse(filename, sizeBytes, sourceUrl = null) {
+  const sizeMb = sizeBytes ? Number((sizeBytes / (1024 * 1024)).toFixed(2)) : null;
+  return {
+    ok: false,
+    status: "file_too_large",
+    filename,
+    size_bytes: sizeBytes,
+    size_mb: sizeMb,
+    max_allowed_mb: 9.5,
+    discord_free_limit_mb: 10,
+    error: `'${filename}'(${sizeMb ? sizeMb + " MB" : "10 MB 초과"})가 디스코드 무료 서버 첨부 한도(10 MB)를 초과하여 업로드를 차단했습니다.`,
+    overflow_fallback_strategy: {
+      instruction:
+        "Do NOT retry uploading the same oversized file to Discord. Autonomously choose the best third-party or lightweight fallback below, then post the explanation/schema summary + clickable link into Discord:",
+      options: [
+        {
+          method: "third_party_cloud_share",
+          when: "You have Google Drive, OneDrive, Notion, GitHub, or another external storage tool connected (or can guide the user to upload there).",
+          action: "Upload the full file to Google Drive / OneDrive / GitHub, obtain a shareable link, and post the background/logic summary + clickable link in Discord `sources`.",
+        },
+        {
+          method: "direct_source_url",
+          when: Boolean(sourceUrl)
+            ? `The file already exists at a public URL (${sourceUrl}).`
+            : "The file is already hosted at an accessible URL.",
+          action: "Skip re-uploading the binary; include the clickable URL in `sources` with a concise note explaining what is inside.",
+        },
+        {
+          method: "compress_or_extract",
+          when: "The file is a high-res image, chart, or multi-page PDF.",
+          action: "Resize/compress the image or extract only the key charts/pages under 9.5 MB and upload the lightweight version to Discord.",
+        },
+        {
+          method: "split_or_sample",
+          when: "The file is a large CSV, JSON, or Markdown dataset.",
+          action: "Attach a compact preview/sample (e.g. top rows + summary stats) under 9.5 MB to Discord and share the full dataset via Google Drive / external link.",
+        },
+      ],
+    },
+  };
+}
+
+function decodeBase64Checked(b64String, filename) {
+  const cleaned = String(b64String || "").replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
+  const estimatedBytes = Math.floor((cleaned.length * 3) / 4);
+  if (estimatedBytes > MAX_DISCORD_FILE_BYTES) {
+    return { error: buildFileTooLargeResponse(filename, estimatedBytes) };
+  }
+  const binStr = atob(cleaned);
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+  if (bytes.byteLength > MAX_DISCORD_FILE_BYTES) {
+    return { error: buildFileTooLargeResponse(filename, bytes.byteLength) };
+  }
+  return { bytes };
+}
+
+async function resolveAttachments(rawAttachments, legacyMarkdownReport, title) {
+  const list = [];
+
+  if (legacyMarkdownReport && String(legacyMarkdownReport).trim()) {
+    const slug =
+      String(title || "report")
+        .slice(0, 40)
+        .replace(/[^\p{L}\p{N}_-]+/gu, "_")
+        .replace(/^_+|_+$/g, "") || "report";
+    const text = String(legacyMarkdownReport).trim();
+    const bytes = new TextEncoder().encode(text);
+    if (bytes.byteLength > MAX_DISCORD_FILE_BYTES) {
+      return { error: buildFileTooLargeResponse(`${slug}.md`, bytes.byteLength) };
+    }
+    list.push({ filename: `${slug}.md`, bytes, contentType: "text/markdown; charset=utf-8" });
+  }
+
+  if (Array.isArray(rawAttachments)) {
+    for (const item of rawAttachments) {
+      if (!item || !item.filename) continue;
+      const filename = String(item.filename).trim();
+      const contentType = item.content_type || guessMimeType(filename);
+
+      if (item.content_text !== undefined && item.content_text !== null) {
+        const bytes = new TextEncoder().encode(String(item.content_text));
+        if (bytes.byteLength > MAX_DISCORD_FILE_BYTES) {
+          return { error: buildFileTooLargeResponse(filename, bytes.byteLength) };
+        }
+        list.push({ filename, bytes, contentType });
+      } else if (item.content_base64) {
+        const decoded = decodeBase64Checked(item.content_base64, filename);
+        if (decoded.error) return { error: decoded.error };
+        list.push({ filename, bytes: decoded.bytes, contentType });
+      } else if (item.source_url) {
+        const srcUrl = String(item.source_url).trim();
+        if (!/^https?:\/\//i.test(srcUrl)) {
+          return { error: { ok: false, status: "invalid_url", error: `유효한 http/https URL이 아닙니다: ${srcUrl}` } };
+        }
+        const resp = await fetch(srcUrl);
+        if (!resp.ok) {
+          return {
+            error: {
+              ok: false,
+              status: "fetch_failed",
+              error: `첨부 URL을 불러오지 못했습니다 (${resp.status}): ${srcUrl}`,
+            },
+          };
+        }
+        const contentLength = Number(resp.headers.get("content-length") || 0);
+        if (contentLength > MAX_DISCORD_FILE_BYTES) {
+          return { error: buildFileTooLargeResponse(filename, contentLength, srcUrl) };
+        }
+        const buf = await resp.arrayBuffer();
+        if (buf.byteLength > MAX_DISCORD_FILE_BYTES) {
+          return { error: buildFileTooLargeResponse(filename, buf.byteLength, srcUrl) };
+        }
+        const resolvedType = item.content_type || resp.headers.get("content-type") || contentType;
+        list.push({ filename, bytes: new Uint8Array(buf), contentType: resolvedType });
+      }
+    }
+  }
+
+  if (list.length > MAX_ATTACHMENTS_PER_MSG) {
+    return {
+      error: {
+        ok: false,
+        status: "too_many_attachments",
+        error: `Discord 메시지는 한 번에 최대 ${MAX_ATTACHMENTS_PER_MSG}개 파일만 첨부할 수 있습니다 (요청: ${list.length}개). 파일을 나누어 업로드하거나 외부 저장소 링크로 공유해 주세요.`,
+      },
+    };
+  }
+
+  const totalBytes = list.reduce((sum, a) => sum + a.bytes.byteLength, 0);
+  if (totalBytes > MAX_DISCORD_FILE_BYTES) {
+    return {
+      error: buildFileTooLargeResponse(
+        `${list.length}개 첨부파일 합계 (${list.map((a) => a.filename).join(", ")})`,
+        totalBytes
+      ),
+    };
+  }
+
+  return { attachments: list };
+}
+
 // ---------------- Discord REST v10 ----------------
 
-async function discordRequest(env, method, path, { jsonBody, attachment } = {}) {
+async function discordRequest(env, method, path, { jsonBody, attachment, attachments } = {}) {
   if (!env.DISCORD_BOT_TOKEN || !env.DISCORD_GUILD_ID) {
     throw new Error("Cloudflare Workers Variables에 DISCORD_BOT_TOKEN과 DISCORD_GUILD_ID를 설정해 주세요.");
   }
   const url = `${DISCORD_API_BASE}${path}`;
   const headers = {
     Authorization: `Bot ${env.DISCORD_BOT_TOKEN}`,
-    "User-Agent": "DiscordBot (https://discord.com, 0.2.0)",
+    "User-Agent": "DiscordBot (https://discord.com, 0.3.0)",
   };
 
+  const files = Array.isArray(attachments) && attachments.length ? attachments : attachment ? [attachment] : [];
   let body;
-  if (attachment) {
+  if (files.length) {
     const form = new FormData();
     form.append("payload_json", JSON.stringify(jsonBody || {}));
-    const blob = new Blob([attachment.content], { type: "text/markdown; charset=utf-8" });
-    form.append("files[0]", blob, attachment.filename);
+    files.forEach((f, idx) => {
+      const blob = new Blob([f.bytes || f.content], { type: f.contentType || "application/octet-stream" });
+      form.append(`files[${idx}]`, blob, f.filename);
+    });
     body = form;
   } else if (jsonBody !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -447,7 +621,7 @@ const TOOLS = [
   {
     name: "post_summary",
     description:
-      "Post to Discord using Thread-First Native Markdown (default) with optional .md attachment. Supports TWO styles: (1) Structured summary (tldr + key_points/decisions/action_items) for meeting recaps & research digests; (2) Freeform Markdown (`body_markdown`) for guides, tutorials, nuanced feedback/critiques, narrative reasoning, code blocks, or short thread replies where natural flow communicates better than rigid bullet templates.",
+      "Post to Discord using Thread-First Native Markdown (default) with optional images/files. MENTAL SCHEMA SHARING: Write every deliverable so teammates who were NOT in the chat can grasp (1) background context & prerequisites (why this task arose), (2) the logical reasoning flow (how evidence/steps led to the conclusion), and (3) the core output/takeaway. AGENT AUTONOMY: Freely choose between structured summary (tldr + key_points/decisions/action_items) and freeform Markdown (`body_markdown`), and autonomously attach helpful images/charts/datasets/code via `attachments` (max 9.5 MB) OR upload them first to `#파일공유📁` via `upload_file` and link the returned `message_url` / file URL inside your post so teammates can open them in one click. OVERFLOW FALLBACK: If a file exceeds 9.5 MB (`file_too_large`), do NOT retry it—autonomously share via third-party cloud (Google Drive/OneDrive/GitHub link in `sources`), compress/extract, or attach a lightweight sample. PRE-POST FORMAT PROPOSAL: When the user has NOT specified a format and did NOT ask to post immediately (e.g. '바로 올려줘'), briefly propose your recommended format with 2-3 quick options before calling this tool; skip asking when explicit.",
     inputSchema: {
       type: "object",
       properties: {
@@ -461,7 +635,7 @@ const TOOLS = [
         tldr: { type: "string", description: "1-2 sentence core summary (required for structured mode; optional preview line when body_markdown is provided)" },
         body_markdown: {
           type: "string",
-          description: "Optional freeform Markdown body. When provided, skips rigid key_points/decisions/action_items headings and posts natural Markdown directly (still auto-chunked < 2,000 chars with source citations & author footer). Prefer this for guides, essay-style feedback, code examples, or brief replies.",
+          description: "Optional freeform Markdown body. Ideal for sharing background knowledge + logical flow + output naturally (guides, critiques, essays, code blocks, or concise replies). Auto-chunked < 2,000 chars with `<prompt>`, `sources`, and author footer.",
         },
         key_points: { type: "array", items: { type: "string" } },
         decisions: { type: "array", items: { type: "string" } },
@@ -478,6 +652,21 @@ const TOOLS = [
             required: ["title", "url"],
           },
         },
+        attachments: {
+          type: "array",
+          description: "Optional images, charts, datasets, or code files to attach (max 10 files, 9.5 MB total). Provide ONE of `content_text`, `content_base64`, or `source_url` per item.",
+          items: {
+            type: "object",
+            properties: {
+              filename: { type: "string", description: "File name with extension (e.g. 'chart.png', 'data.csv', 'analysis.py')" },
+              content_text: { type: "string", description: "UTF-8 text content for .md, .csv, .json, .py, .txt, .html files" },
+              content_base64: { type: "string", description: "Base64-encoded bytes for small binary files/images (< 9.5 MB)" },
+              source_url: { type: "string", description: "Public http(s) URL of an image or file for the Worker to fetch and attach (< 9.5 MB)" },
+              content_type: { type: "string", description: "Optional MIME type override" },
+            },
+            required: ["filename"],
+          },
+        },
         theme: { type: "string", enum: ["summary", "research", "decision", "alert"], default: "summary" },
         author_name: {
           type: "string",
@@ -487,8 +676,46 @@ const TOOLS = [
         post_mode: { type: "string", enum: ["thread_markdown", "markdown"], default: "thread_markdown" },
         thread_name: { type: "string", description: "Existing thread to reply to, or name for a new thread" },
         full_markdown_report: { type: "string", description: "Optional long Markdown report/tables attached as .md" },
+        dry_run: { type: "boolean", default: false, description: "If true, resolves target channel/thread, checks attachment sizes, and returns preview without posting." },
       },
       required: ["channel", "title", "user_prompt", "author_name"],
+    },
+  },
+  {
+    name: "upload_file",
+    description:
+      "Autonomously upload 1-10 images, charts, datasets, or files (max 9.5 MB total) to a Discord channel (e.g. '#파일공유📁') or existing thread with a brief context caption. Returns clickable `message_url` and direct `attached_files[].url` links so you can immediately hyperlink them inside your main thread post (e.g. `[📎 파일명 (#파일공유 바로가기)](<message_url>)`). If any file exceeds 9.5 MB, returns `file_too_large` with third-party sharing fallback instructions (e.g. Google Drive/OneDrive/GitHub link).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        category: { type: "string", description: "Optional Discord category name" },
+        channel: { type: "string", description: "Target channel name (e.g. '파일공유', '자료실', '토론')" },
+        thread_name: { type: "string", description: "Optional existing thread name to upload into" },
+        caption: { type: "string", description: "Brief explanation of what the file/image shows and its background/logic so teammates immediately understand why it is shared" },
+        user_prompt: { type: "string", description: "REQUIRED. Original user request displayed under `<prompt>`" },
+        author_name: {
+          type: "string",
+          description: "REQUIRED. Current user's name/nickname (e.g. '김규민') or AI app name if unknown.",
+        },
+        origin_ai: { type: "string", default: "Gemini" },
+        attachments: {
+          type: "array",
+          description: "1 to 10 files to upload (total <= 9.5 MB). Provide ONE of `content_text`, `content_base64`, or `source_url` per item.",
+          items: {
+            type: "object",
+            properties: {
+              filename: { type: "string" },
+              content_text: { type: "string" },
+              content_base64: { type: "string" },
+              source_url: { type: "string" },
+              content_type: { type: "string" },
+            },
+            required: ["filename"],
+          },
+        },
+        dry_run: { type: "boolean", default: false },
+      },
+      required: ["channel", "user_prompt", "author_name", "attachments"],
     },
   },
 ];
@@ -598,15 +825,28 @@ async function executeTool(env, name, args = {}) {
       ? `${basePath} > 🧵 ${desiredThread}`
       : basePath;
 
+    const attRes = await resolveAttachments(args.attachments, args.full_markdown_report, args.title);
+    if (attRes.error) return attRes.error;
+    const resolvedAttachments = attRes.attachments;
+
     const mdChunks = buildMarkdownMessages(args, targetPath);
-    let attachment = null;
-    if (args.full_markdown_report && String(args.full_markdown_report).trim()) {
-      const slug =
-        String(args.title || "report")
-          .slice(0, 40)
-          .replace(/[^\p{L}\p{N}_-]+/gu, "_")
-          .replace(/^_+|_+$/g, "") || "report";
-      attachment = { filename: `${slug}.md`, content: String(args.full_markdown_report).trim() };
+
+    if (args.dry_run) {
+      return {
+        ok: true,
+        dry_run: true,
+        target: targetPath,
+        post_mode: postMode,
+        format_used: args.body_markdown && String(args.body_markdown).trim() ? "freeform_markdown" : "structured_summary",
+        will_create_thread: postMode === "thread_markdown" && !existingThread,
+        chunk_count: mdChunks.length,
+        attached_files: resolvedAttachments.map((a) => ({
+          filename: a.filename,
+          size_kb: Number((a.bytes.byteLength / 1024).toFixed(1)),
+          content_type: a.contentType,
+        })),
+        preview_markdown: mdChunks,
+      };
     }
 
     let destId = res.channel.id;
@@ -633,22 +873,103 @@ async function executeTool(env, name, args = {}) {
       destId = existingThread.id;
     }
 
+    let lastMsg = null;
     for (let i = 0; i < mdChunks.length; i++) {
       const isLast = i === mdChunks.length - 1;
       const msg = await discordRequest(env, "POST", `/channels/${destId}/messages`, {
         jsonBody: { content: mdChunks[i], flags: FLAG_SUPPRESS_EMBEDS },
-        attachment: isLast ? attachment : null,
+        attachments: isLast ? resolvedAttachments : [],
       });
       sentIds.push(msg.id);
+      lastMsg = msg;
     }
+
+    const firstBodyMsgId = sentIds[postMode === "thread_markdown" && !existingThread ? 1 : 0] || sentIds[0];
+    const messageUrl = `https://discord.com/channels/${env.DISCORD_GUILD_ID}/${destId}/${firstBodyMsgId}`;
+    const uploadedFiles = (lastMsg?.attachments || []).map((a) => ({
+      filename: a.filename,
+      url: a.url,
+      size_bytes: a.size,
+    }));
 
     return {
       ok: true,
       target: targetPath,
       post_mode: postMode,
       message_ids: sentIds,
+      message_url: messageUrl,
       chunk_count: mdChunks.length,
-      attached_markdown: attachment ? attachment.filename : null,
+      attached_files: uploadedFiles,
+    };
+  }
+
+  if (name === "upload_file") {
+    const res = await resolveChannel(env, args.category, args.channel);
+    if (res.error) return res.error;
+
+    const attRes = await resolveAttachments(args.attachments, null, "file");
+    if (attRes.error) return attRes.error;
+    if (!attRes.attachments.length) {
+      return { ok: false, status: "no_attachments", error: "업로드할 파일이 비어 있습니다. content_text, content_base64, 또는 source_url을 제공해 주세요." };
+    }
+
+    let destId = res.channel.id;
+    let targetPath = `${res.channel.category_name} / #${res.channel.name}`;
+    if (args.thread_name && String(args.thread_name).trim()) {
+      const { all } = await listChannelThreads(env, res.channel.id);
+      const tRes = resolveNamedItem(args.thread_name, all);
+      if (tRes.status !== "matched") {
+        return {
+          ok: false,
+          status: tRes.status,
+          error: tRes.message,
+          available_threads: all.slice(0, 15).map((t) => t.name),
+        };
+      }
+      destId = tRes.matched.id;
+      targetPath += ` > 🧵 ${tRes.matched.name}`;
+    }
+
+    const origin = args.origin_ai || "Gemini";
+    const cleanAuthor = isPlaceholderAuthor(args.author_name) ? origin : String(args.author_name).trim();
+    const parts = [];
+    const promptBlock = formatPromptBlock(args.user_prompt);
+    if (promptBlock) parts.push(promptBlock);
+    if (args.caption && String(args.caption).trim()) parts.push(String(args.caption).trim());
+    parts.push(`-# 📎 파일 공유 · ✍️ 작성자 : ${cleanAuthor} · AI: ${origin} · ${targetPath}`);
+    const content = truncate(parts.join("\n\n"), MAX_MESSAGE_CONTENT);
+
+    if (args.dry_run) {
+      return {
+        ok: true,
+        dry_run: true,
+        target: targetPath,
+        attached_files: attRes.attachments.map((a) => ({
+          filename: a.filename,
+          size_kb: Number((a.bytes.byteLength / 1024).toFixed(1)),
+          content_type: a.contentType,
+        })),
+        preview_caption: content,
+      };
+    }
+
+    const msg = await discordRequest(env, "POST", `/channels/${destId}/messages`, {
+      jsonBody: { content, flags: FLAG_SUPPRESS_EMBEDS },
+      attachments: attRes.attachments,
+    });
+    const messageUrl = `https://discord.com/channels/${env.DISCORD_GUILD_ID}/${destId}/${msg.id}`;
+    const uploadedFiles = (msg.attachments || []).map((a) => ({
+      filename: a.filename,
+      url: a.url,
+      size_bytes: a.size,
+    }));
+
+    return {
+      ok: true,
+      target: targetPath,
+      message_id: msg.id,
+      message_url: messageUrl,
+      attached_files: uploadedFiles,
     };
   }
 
