@@ -124,6 +124,20 @@ def build_markdown_messages(
     suppress_link_previews: bool = True,
 ) -> list[str]:
     """Render a SummaryPayload into clean, scannable native Discord Markdown chunks."""
+    today_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    author_prefix = f"✍️ 작성자: {payload.author_name.strip()} · " if payload.author_name else ""
+    footer_line = f"-# {author_prefix}AI: {payload.origin_ai} · {target_path} · {today_str}"
+
+    if payload.body_markdown and payload.body_markdown.strip():
+        parts = [payload.body_markdown.strip()]
+        if payload.sources:
+            src_lines = "\n".join(
+                _format_source_md(payload.sources, suppress_previews=suppress_link_previews)
+            )
+            parts.append(f"### 📚 원본 출처\n{src_lines}")
+        parts.append(footer_line)
+        return split_markdown_chunks("\n\n".join(parts), limit=MAX_MESSAGE_CONTENT)
+
     badge = THEME_BADGES.get(payload.theme, "📝 요약")
     parts: list[str] = [
         f"## {badge} | {payload.title}",
@@ -152,9 +166,7 @@ def build_markdown_messages(
         )
         parts.append(f"### 📚 원본 출처\n{src_lines}")
 
-    today_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    author_prefix = f"✍️ 작성자: {payload.author_name.strip()} · " if payload.author_name else ""
-    parts.append(f"-# {author_prefix}AI: {payload.origin_ai} · {target_path} · {today_str}")
+    parts.append(footer_line)
 
     full_md = "\n\n".join(parts)
     return split_markdown_chunks(full_md, limit=MAX_MESSAGE_CONTENT)
@@ -180,10 +192,18 @@ def build_thread_anchor_embed(
         meta_bits.append(f"출처 {len(payload.sources)}건")
     meta_line = " · ".join(meta_bits) if meta_bits else "상세 내용은 스레드 확인"
 
+    preview_line = payload.tldr.strip()
+    if not preview_line and payload.body_markdown:
+        for line in payload.body_markdown.splitlines():
+            if line.strip():
+                preview_line = line.strip()
+                break
+    preview_line = preview_line or payload.title
+
     return {
         "author": {"name": _truncate(f"{bot_label} · {badge}", MAX_AUTHOR_NAME)},
         "title": _truncate(payload.title, MAX_EMBED_TITLE),
-        "description": _truncate(f"> {payload.tldr.strip()}\n\n🧵 **상세 정리 및 출처는 아래 스레드에서 확인하세요.**", MAX_EMBED_DESCRIPTION),
+        "description": _truncate(f"> {preview_line}\n\n🧵 **상세 정리 및 출처는 아래 스레드에서 확인하세요.**", MAX_EMBED_DESCRIPTION),
         "color": color,
         "footer": {"text": _truncate(f"{meta_line}  |  {payload.origin_ai}  |  {target_path}", MAX_FOOTER_TEXT)},
         "timestamp": datetime.now(timezone.utc).isoformat(),

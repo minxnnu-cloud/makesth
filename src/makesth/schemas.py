@@ -51,7 +51,11 @@ class SummaryPayload(BaseModel):
     """Structured summary payload rendered into Discord Embeds (+ optional .md report)."""
 
     title: str = Field(..., min_length=1, max_length=220, description="카드 제목 (예: 2026-12-27 주제 정하기 요약)")
-    tldr: str = Field(..., min_length=1, max_length=1500, description="핵심 내용을 1~3문장으로 요약한 TL;DR")
+    tldr: str = Field(default="", max_length=1500, description="핵심 내용을 1~3문장으로 요약한 TL;DR")
+    body_markdown: str | None = Field(
+        default=None,
+        description="자유 마크다운 본문 (가이드·첨언·논리 해설·짧은 답글 등 고정 양식 없이 자연스럽게 작성할 때 사용)",
+    )
     key_points: list[str] = Field(default_factory=list, description="핵심 논의·발견 포인트 목록")
     decisions: list[str] = Field(default_factory=list, description="확정된 결론 또는 합의 사항")
     action_items: list[str] = Field(default_factory=list, description="다음 할 일 / 체크리스트")

@@ -185,7 +185,47 @@ function splitMarkdownChunks(text, limit = MAX_MESSAGE_CONTENT) {
   return chunks;
 }
 
+const PLACEHOLDER_AUTHORS = new Set([
+  "",
+  "username",
+  "user",
+  "unknown",
+  "anonymous",
+  "none",
+  "null",
+  "닉네임",
+  "이름",
+  "본인이름",
+  "본인닉네임",
+  "사용자",
+]);
+
+function isPlaceholderAuthor(val) {
+  const norm = String(val || "").trim().toLowerCase();
+  return !norm || PLACEHOLDER_AUTHORS.has(norm);
+}
+
 function buildMarkdownMessages(args, targetPath) {
+  const origin = args.origin_ai || "Gemini";
+  const cleanAuthor = isPlaceholderAuthor(args.author_name) ? origin : String(args.author_name).trim();
+  const footerLine = `-# ✍️ 작성자 : ${cleanAuthor} · AI: ${origin} · ${targetPath}`;
+
+  // Freeform Markdown mode: preserves natural prose, tutorials, code blocks, or concise replies
+  if (args.body_markdown && String(args.body_markdown).trim()) {
+    const parts = [String(args.body_markdown).trim()];
+    if (Array.isArray(args.sources) && args.sources.length) {
+      const lines = args.sources.map((s, i) => {
+        const safeTitle = String(s.title || "출처").replace(/\[/g, "(").replace(/\]/g, ")");
+        const note = s.note ? ` — ${s.note}` : "";
+        return `${i + 1}. [${safeTitle}](<${s.url}>)${note}`;
+      });
+      parts.push("### 📚 원본 출처\n" + lines.join("\n"));
+    }
+    parts.push(footerLine);
+    return splitMarkdownChunks(parts.join("\n\n"));
+  }
+
+  // Structured summary mode
   const badge = THEME_BADGES[args.theme] || "📝 요약";
   const parts = [`## ${badge} | ${args.title}`, `> ${String(args.tldr || "").trim()}`];
 
@@ -206,9 +246,7 @@ function buildMarkdownMessages(args, targetPath) {
     });
     parts.push("### 📚 원본 출처\n" + lines.join("\n"));
   }
-  const origin = args.origin_ai || "Gemini";
-  const authorPart = args.author_name ? `✍️ 작성자: ${String(args.author_name).trim()} · ` : "";
-  parts.push(`-# ${authorPart}AI: ${origin} · ${targetPath}`);
+  parts.push(footerLine);
   return splitMarkdownChunks(parts.join("\n\n"));
 }
 
@@ -222,10 +260,15 @@ function buildAnchorEmbed(args, botLabel, targetPath) {
   if (args.sources?.length) meta.push(`출처 ${args.sources.length}건`);
   const metaLine = meta.length ? meta.join(" · ") : "상세 내용은 스레드 확인";
 
+  const previewText =
+    (args.tldr && String(args.tldr).trim()) ||
+    String(args.body_markdown || "").trim().split("\n").find((l) => l.trim()) ||
+    args.title;
+
   return {
     author: { name: truncate(`${botLabel} · ${badge}`, 256) },
     title: truncate(args.title, 256),
-    description: truncate(`> ${String(args.tldr || "").trim()}\n\n🧵 **상세 정리 및 출처는 아래 스레드에서 확인하세요.**`, 4096),
+    description: truncate(`> ${previewText}\n\n🧵 **상세 정리 및 출처는 아래 스레드에서 확인하세요.**`, 4096),
     color,
     footer: { text: truncate(`${metaLine}  |  ${args.origin_ai || "Gemini"}  |  ${targetPath}`, 2048) },
     timestamp: new Date().toISOString(),
@@ -389,14 +432,18 @@ const TOOLS = [
   {
     name: "post_summary",
     description:
-      "Post a structured summary or sourced research report to Discord using Thread-First Native Markdown (default) with optional .md report attachment.",
+      "Post to Discord using Thread-First Native Markdown (default) with optional .md attachment. Supports TWO styles: (1) Structured summary (tldr + key_points/decisions/action_items) for meeting recaps & research digests; (2) Freeform Markdown (`body_markdown`) for guides, tutorials, nuanced feedback/critiques, narrative reasoning, code blocks, or short thread replies where natural flow communicates better than rigid bullet templates.",
     inputSchema: {
       type: "object",
       properties: {
         category: { type: "string", description: "Optional Discord category name" },
         channel: { type: "string", description: "Target channel name (e.g. '봇', '토론', '자료실')" },
-        title: { type: "string", description: "Summary or report title" },
-        tldr: { type: "string", description: "1-2 sentence core summary" },
+        title: { type: "string", description: "Post or thread title" },
+        tldr: { type: "string", description: "1-2 sentence core summary (required for structured mode; optional preview line when body_markdown is provided)" },
+        body_markdown: {
+          type: "string",
+          description: "Optional freeform Markdown body. When provided, skips rigid key_points/decisions/action_items headings and posts natural Markdown directly (still auto-chunked < 2,000 chars with source citations & author footer). Prefer this for guides, essay-style feedback, code examples, or brief replies.",
+        },
         key_points: { type: "array", items: { type: "string" } },
         decisions: { type: "array", items: { type: "string" } },
         action_items: { type: "array", items: { type: "string" } },
@@ -415,14 +462,14 @@ const TOOLS = [
         theme: { type: "string", enum: ["summary", "research", "decision", "alert"], default: "summary" },
         author_name: {
           type: "string",
-          description: "Teammate name or nickname who requested this post (e.g. '030', '규민'). Optional if ?user= is set in MCP URL.",
+          description: "REQUIRED. Put the current user's name/nickname from your account/profile context or chat (e.g. '김규민', '030'). NEVER pass placeholders like 'username' or 'user'. If the user's name is unknown, pass your AI app name (e.g. 'Gemini', 'ChatGPT', 'Claude'). Note: if the teammate configured ?user=<name> in their MCP URL, the server automatically prioritizes that URL username.",
         },
         origin_ai: { type: "string", default: "Gemini" },
         post_mode: { type: "string", enum: ["thread_markdown", "markdown"], default: "thread_markdown" },
         thread_name: { type: "string", description: "Existing thread to reply to, or name for a new thread" },
         full_markdown_report: { type: "string", description: "Optional long Markdown report/tables attached as .md" },
       },
-      required: ["channel", "title", "tldr"],
+      required: ["channel", "title", "author_name"],
     },
   },
 ];
@@ -669,10 +716,13 @@ export default {
       }
 
       if (method === "tools/call") {
-        const defaultUser = url.searchParams.get("user") || request.headers.get("X-Makesth-User") || "";
+        const urlUser = url.searchParams.get("user") || request.headers.get("X-Makesth-User") || "";
         const callArgs = { ...(params?.arguments || {}) };
-        if (defaultUser && !callArgs.author_name) {
-          callArgs.author_name = defaultUser;
+        // Priority: 1) real ?user=<name> in URL -> 2) AI-provided real author_name -> 3) AI app name (origin_ai)
+        if (!isPlaceholderAuthor(urlUser)) {
+          callArgs.author_name = urlUser.trim();
+        } else if (isPlaceholderAuthor(callArgs.author_name)) {
+          callArgs.author_name = callArgs.origin_ai || "Gemini";
         }
         const result = await executeTool(env, params?.name, callArgs);
         return jsonResponse({

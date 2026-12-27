@@ -314,7 +314,8 @@ async def create_thread(
 async def post_summary(
     channel: str,
     title: str,
-    tldr: str,
+    tldr: str = "",
+    body_markdown: str | None = None,
     category: str | None = None,
     key_points: list[str] | None = None,
     decisions: list[str] | None = None,
@@ -359,6 +360,7 @@ async def post_summary(
     payload = SummaryPayload(
         title=title,
         tldr=tldr,
+        body_markdown=body_markdown,
         key_points=key_points or [],
         decisions=decisions or [],
         action_items=action_items or [],

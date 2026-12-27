@@ -14,10 +14,13 @@ description: >-
 1. **Thread-First + Native Markdown 기본 적용 (`post_mode="thread_markdown"`)**
    - 메인 채널(`# 봇🤖`, `# 토론💡`, `# 정보` 등)에는 **짧은 인덱스 카드(Anchor Embed)**만 남기고, 상세 내용은 `YYYY MM DD <주제>` 형식의 스레드 안에서 **네이티브 Markdown**으로 작성한다.
    - 기존 스레드에 이어서 정리할 때는 `thread_name`을 지정해 해당 스레드 안에 바로 답글을 단다.
-2. **원본 출처 필수 기록 (`sources`)**
+2. **내용 성격에 따른 2-트랙 포맷 선택 (획일화 방지)**
+   - **구조화 양식 (`tldr` + `key_points` / `decisions` / `action_items`)**: 회의록, 채팅 요약, 리서치+할 일 정리처럼 빠른 스캔이 중요할 때 사용한다.
+   - **자유 마크다운 (`body_markdown`)**: 가이드/튜토리얼, 논문 첨언·논리 전개, 코드블록 예시, 짧은 스레드 답글처럼 자연스러운 문맥과 서사가 전달력을 결정할 때 사용한다.
+3. **원본 출처 필수 기록 (`sources`)**
    - 웹 검색이나 공공데이터/논문 조사를 수행한 경우, 사용한 모든 원본 자료의 `{"title": "기관/문서명", "url": "https://...", "note": "핵심 내용"}`을 `sources`에 반드시 포함한다.
    - 확인되지 않은 URL을 추측하거나 꾸며내지 않는다.
-3. **긴 표·리포트는 `.md` 첨부 병행 (`full_markdown_report`)**
+4. **긴 표·리포트는 `.md` 첨부 병행 (`full_markdown_report`)**
    - 비교표(Markdown Table)나 3,500자 이상의 심층 리서치 결과는 요약 본문을 스레드 Markdown으로 깔끔히 올리고, 전체 표·원문은 `full_markdown_report`로 `.md` 파일을 함께 첨부한다. (Discord 네이티브 `.md` 미리보기에서 표가 깔끔하게 렌더링됨)
 
 ## 표준 실행 파이프라인
