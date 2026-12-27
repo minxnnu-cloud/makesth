@@ -888,6 +888,13 @@ async function executeTool(env, name, args = {}) {
   }
 
   if (name === "post_summary") {
+    if (!args.user_prompt || !String(args.user_prompt).trim()) {
+      return {
+        ok: false,
+        status: "missing_user_prompt",
+        error: "`user_prompt`(사용자가 입력한 원본 채팅 요청)는 필수입니다. 글 상단 `<prompt>`에 기록할 수 있도록 사용자의 원본 요청을 `user_prompt`에 담아 다시 호출해 주세요.",
+      };
+    }
     const res = await resolveChannel(env, args.category, args.channel);
     if (res.error) return res.error;
 
@@ -1006,6 +1013,13 @@ async function executeTool(env, name, args = {}) {
   }
 
   if (name === "upload_file") {
+    if (!args.user_prompt || !String(args.user_prompt).trim()) {
+      return {
+        ok: false,
+        status: "missing_user_prompt",
+        error: "`user_prompt`(사용자가 입력한 원본 채팅 요청)는 필수입니다. 상단 `<prompt>`에 기록할 수 있도록 사용자의 원본 요청을 `user_prompt`에 담아 다시 호출해 주세요.",
+      };
+    }
     const res = await resolveChannel(env, args.category, args.channel);
     if (res.error) return res.error;
 
