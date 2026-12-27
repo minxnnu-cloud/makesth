@@ -718,6 +718,24 @@ const TOOLS = [
       required: ["channel", "user_prompt", "author_name", "attachments"],
     },
   },
+  {
+    name: "delete_target",
+    description:
+      "Safely delete a Discord thread (by `thread_name` or `thread_id`) or a specific message (by `message_id`). SAFETY LOCK: Call with `confirm=false` first to preview the target, or only pass `confirm=true` after explicit user confirmation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        category: { type: "string", description: "Optional Discord category name" },
+        channel: { type: "string", description: "Discord channel name containing the thread or message" },
+        target_type: { type: "string", enum: ["thread", "message"], description: "Delete an entire thread or a single message" },
+        thread_name: { type: "string", description: "Thread name (fuzzy matched)" },
+        thread_id: { type: "string", description: "Optional exact thread ID" },
+        message_id: { type: "string", description: "Exact message ID when target_type='message'" },
+        confirm: { type: "boolean", default: false, description: "Must be true to execute deletion. False returns a dry-run preview." },
+      },
+      required: ["channel", "target_type"],
+    },
+  },
 ];
 
 // ---------------- Tool Execution ----------------
@@ -728,11 +746,17 @@ async function executeTool(env, name, args = {}) {
   if (name === "list_channels") {
     const raw = await discordRequest(env, "GET", `/guilds/${env.DISCORD_GUILD_ID}/channels`);
     const { categories, channels } = organizeChannels(raw);
+    const formatCh = (c) => ({
+      id: c.id,
+      name: c.name,
+      mention: `<#${c.id}>`,
+      url: `https://discord.com/channels/${env.DISCORD_GUILD_ID}/${c.id}`,
+    });
     const grouped = categories.map((cat) => ({
       category_name: cat.name,
-      channels: channels.filter((c) => c.parent_id === cat.id).map((c) => ({ id: c.id, name: c.name })),
+      channels: channels.filter((c) => c.parent_id === cat.id).map(formatCh),
     }));
-    const uncategorized = channels.filter((c) => !c.parent_id).map((c) => ({ id: c.id, name: c.name }));
+    const uncategorized = channels.filter((c) => !c.parent_id).map(formatCh);
     if (uncategorized.length) {
       grouped.unshift({ category_name: "(카테고리 없음)", channels: uncategorized });
     }
@@ -743,11 +767,18 @@ async function executeTool(env, name, args = {}) {
     const res = await resolveChannel(env, args.category, args.channel);
     if (res.error) return res.error;
     const { active, archived } = await listChannelThreads(env, res.channel.id);
+    const formatTh = (t) => ({
+      id: t.id,
+      name: t.name,
+      mention: `<#${t.id}>`,
+      url: `https://discord.com/channels/${env.DISCORD_GUILD_ID}/${t.id}`,
+    });
     return {
       ok: true,
       channel: `${res.channel.category_name} / #${res.channel.name}`,
-      active_threads: active.map((t) => ({ id: t.id, name: t.name })),
-      archived_threads: archived.map((t) => ({ id: t.id, name: t.name })),
+      channel_mention: `<#${res.channel.id}>`,
+      active_threads: active.map(formatTh),
+      archived_threads: archived.map(formatTh),
     };
   }
 
@@ -896,6 +927,9 @@ async function executeTool(env, name, args = {}) {
       ok: true,
       target: targetPath,
       post_mode: postMode,
+      thread_id: destId,
+      thread_mention: `<#${destId}>`,
+      thread_url: `https://discord.com/channels/${env.DISCORD_GUILD_ID}/${destId}`,
       message_ids: sentIds,
       message_url: messageUrl,
       chunk_count: mdChunks.length,
@@ -971,6 +1005,94 @@ async function executeTool(env, name, args = {}) {
       message_url: messageUrl,
       attached_files: uploadedFiles,
     };
+  }
+
+  if (name === "delete_target") {
+    const res = await resolveChannel(env, args.category, args.channel);
+    if (res.error) return res.error;
+    const basePath = `${res.channel.category_name} / #${res.channel.name}`;
+    const confirmed = Boolean(args.confirm);
+
+    if (args.target_type === "thread") {
+      let targetThread = null;
+      if (args.thread_id && String(args.thread_id).trim()) {
+        targetThread = await discordRequest(env, "GET", `/channels/${String(args.thread_id).trim()}`);
+      } else if (args.thread_name && String(args.thread_name).trim()) {
+        const { all } = await listChannelThreads(env, res.channel.id);
+        const tRes = resolveNamedItem(args.thread_name, all);
+        if (tRes.status !== "matched") {
+          return {
+            ok: false,
+            status: tRes.status,
+            error: tRes.message,
+            available_threads: all.slice(0, 15).map((t) => ({ id: t.id, name: t.name, mention: `<#${t.id}>` })),
+          };
+        }
+        targetThread = tRes.matched;
+      } else {
+        return { ok: false, status: "missing_target", error: "target_type='thread'일 때는 thread_name 또는 thread_id가 필요합니다." };
+      }
+
+      const preview = {
+        target_type: "thread",
+        channel: basePath,
+        thread_id: targetThread.id,
+        thread_name: targetThread.name,
+        thread_mention: `<#${targetThread.id}>`,
+      };
+      if (!confirmed) {
+        return {
+          ok: true,
+          dry_run: true,
+          message: "안전 잠금 활성화: 실제 삭제를 실행하려면 사용자 확인 후 confirm=true로 다시 호출해 주세요.",
+          will_delete: preview,
+        };
+      }
+
+      await discordRequest(env, "DELETE", `/channels/${targetThread.id}`);
+      return {
+        ok: true,
+        deleted: true,
+        ...preview,
+        note: "스레드를 삭제했습니다. 채널에 남은 Anchor Embed 안내 카드도 지우려면 해당 message_id로 target_type='message' 삭제를 호출해 주세요.",
+      };
+    }
+
+    if (args.target_type === "message") {
+      if (!args.message_id || !String(args.message_id).trim()) {
+        return { ok: false, status: "missing_target", error: "target_type='message'일 때는 message_id가 필요합니다." };
+      }
+      let destId = res.channel.id;
+      let targetPath = basePath;
+      if (args.thread_name && String(args.thread_name).trim()) {
+        const { all } = await listChannelThreads(env, res.channel.id);
+        const tRes = resolveNamedItem(args.thread_name, all);
+        if (tRes.status !== "matched") {
+          return {
+            ok: false,
+            status: tRes.status,
+            error: tRes.message,
+            available_threads: all.slice(0, 15).map((t) => ({ id: t.id, name: t.name, mention: `<#${t.id}>` })),
+          };
+        }
+        destId = tRes.matched.id;
+        targetPath += ` > 🧵 ${tRes.matched.name}`;
+      }
+      const msgId = String(args.message_id).trim();
+      const preview = { target_type: "message", target: targetPath, message_id: msgId };
+      if (!confirmed) {
+        return {
+          ok: true,
+          dry_run: true,
+          message: "안전 잠금 활성화: 실제 삭제를 실행하려면 사용자 확인 후 confirm=true로 다시 호출해 주세요.",
+          will_delete: preview,
+        };
+      }
+      await discordRequest(env, "DELETE", `/channels/${destId}/messages/${msgId}`);
+      return { ok: true, deleted: true, ...preview };
+    }
+
+    return { ok: false, status: "invalid_target_type", error: "target_type은 'thread' 또는 'message'여야 합니다." };
   }
 
   throw new Error(`Unknown tool: ${name}`);
