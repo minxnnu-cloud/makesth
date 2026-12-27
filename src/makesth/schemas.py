@@ -51,6 +51,11 @@ class SummaryPayload(BaseModel):
     """Structured summary payload rendered into Discord Embeds (+ optional .md report)."""
 
     title: str = Field(..., min_length=1, max_length=220, description="카드 제목 (예: 2026-12-27 주제 정하기 요약)")
+    user_prompt: str | None = Field(
+        default=None,
+        max_length=1000,
+        description="이 결과를 생성한 사용자의 원본 채팅 프롬프트 (글 맨 위 <prompt>로 표시)",
+    )
     tldr: str = Field(default="", max_length=1500, description="핵심 내용을 1~3문장으로 요약한 TL;DR")
     body_markdown: str | None = Field(
         default=None,

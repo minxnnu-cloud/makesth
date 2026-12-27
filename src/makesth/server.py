@@ -314,6 +314,7 @@ async def create_thread(
 async def post_summary(
     channel: str,
     title: str,
+    user_prompt: str | None = None,
     tldr: str = "",
     body_markdown: str | None = None,
     category: str | None = None,
@@ -359,6 +360,7 @@ async def post_summary(
     parsed_extra = [SummarySection(**sec) for sec in (extra_sections or [])]
     payload = SummaryPayload(
         title=title,
+        user_prompt=user_prompt,
         tldr=tldr,
         body_markdown=body_markdown,
         key_points=key_points or [],

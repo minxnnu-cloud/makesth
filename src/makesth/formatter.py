@@ -117,6 +117,14 @@ def split_markdown_chunks(text: str, limit: int = MAX_MESSAGE_CONTENT) -> list[s
     return chunks
 
 
+def _format_prompt_block(user_prompt: str | None) -> str | None:
+    raw = (user_prompt or "").strip()
+    if not raw:
+        return None
+    quoted = "\n".join(f"> {line}" for line in raw.splitlines())
+    return f"`<prompt>`\n{quoted}"
+
+
 def build_markdown_messages(
     payload: SummaryPayload,
     *,
@@ -125,11 +133,15 @@ def build_markdown_messages(
 ) -> list[str]:
     """Render a SummaryPayload into clean, scannable native Discord Markdown chunks."""
     today_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    author_prefix = f"✍️ 작성자: {payload.author_name.strip()} · " if payload.author_name else ""
+    author_prefix = f"✍️ 작성자 : {payload.author_name.strip()} · " if payload.author_name else ""
     footer_line = f"-# {author_prefix}AI: {payload.origin_ai} · {target_path} · {today_str}"
+    prompt_block = _format_prompt_block(payload.user_prompt)
 
     if payload.body_markdown and payload.body_markdown.strip():
-        parts = [payload.body_markdown.strip()]
+        parts = []
+        if prompt_block:
+            parts.append(prompt_block)
+        parts.append(payload.body_markdown.strip())
         if payload.sources:
             src_lines = "\n".join(
                 _format_source_md(payload.sources, suppress_previews=suppress_link_previews)
@@ -139,10 +151,13 @@ def build_markdown_messages(
         return split_markdown_chunks("\n\n".join(parts), limit=MAX_MESSAGE_CONTENT)
 
     badge = THEME_BADGES.get(payload.theme, "📝 요약")
-    parts: list[str] = [
+    parts: list[str] = []
+    if prompt_block:
+        parts.append(prompt_block)
+    parts.extend([
         f"## {badge} | {payload.title}",
         f"> {payload.tldr.strip()}",
-    ]
+    ])
 
     if payload.key_points:
         bullets = "\n".join(f"- {item.strip()}" for item in payload.key_points if item.strip())

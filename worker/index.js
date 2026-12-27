@@ -205,14 +205,27 @@ function isPlaceholderAuthor(val) {
   return !norm || PLACEHOLDER_AUTHORS.has(norm);
 }
 
+function formatPromptBlock(userPrompt) {
+  const raw = String(userPrompt || "").trim();
+  if (!raw) return null;
+  const quoted = raw
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n");
+  return "`<prompt>`\n" + quoted;
+}
+
 function buildMarkdownMessages(args, targetPath) {
   const origin = args.origin_ai || "Gemini";
   const cleanAuthor = isPlaceholderAuthor(args.author_name) ? origin : String(args.author_name).trim();
   const footerLine = `-# ✍️ 작성자 : ${cleanAuthor} · AI: ${origin} · ${targetPath}`;
+  const promptBlock = formatPromptBlock(args.user_prompt);
 
   // Freeform Markdown mode: preserves natural prose, tutorials, code blocks, or concise replies
   if (args.body_markdown && String(args.body_markdown).trim()) {
-    const parts = [String(args.body_markdown).trim()];
+    const parts = [];
+    if (promptBlock) parts.push(promptBlock);
+    parts.push(String(args.body_markdown).trim());
     if (Array.isArray(args.sources) && args.sources.length) {
       const lines = args.sources.map((s, i) => {
         const safeTitle = String(s.title || "출처").replace(/\[/g, "(").replace(/\]/g, ")");
@@ -227,7 +240,9 @@ function buildMarkdownMessages(args, targetPath) {
 
   // Structured summary mode
   const badge = THEME_BADGES[args.theme] || "📝 요약";
-  const parts = [`## ${badge} | ${args.title}`, `> ${String(args.tldr || "").trim()}`];
+  const parts = [];
+  if (promptBlock) parts.push(promptBlock);
+  parts.push(`## ${badge} | ${args.title}`, `> ${String(args.tldr || "").trim()}`);
 
   if (Array.isArray(args.key_points) && args.key_points.length) {
     parts.push("### 📌 핵심 포인트\n" + args.key_points.map((x) => `- ${String(x).trim()}`).join("\n"));
@@ -439,6 +454,10 @@ const TOOLS = [
         category: { type: "string", description: "Optional Discord category name" },
         channel: { type: "string", description: "Target channel name (e.g. '봇', '토론', '자료실')" },
         title: { type: "string", description: "Post or thread title" },
+        user_prompt: {
+          type: "string",
+          description: "REQUIRED. The user's original chat prompt/request that triggered this Discord post. Displayed at the very top under `<prompt>` so teammates know what question/command produced this result.",
+        },
         tldr: { type: "string", description: "1-2 sentence core summary (required for structured mode; optional preview line when body_markdown is provided)" },
         body_markdown: {
           type: "string",
@@ -469,7 +488,7 @@ const TOOLS = [
         thread_name: { type: "string", description: "Existing thread to reply to, or name for a new thread" },
         full_markdown_report: { type: "string", description: "Optional long Markdown report/tables attached as .md" },
       },
-      required: ["channel", "title", "author_name"],
+      required: ["channel", "title", "user_prompt", "author_name"],
     },
   },
 ];
