@@ -35,10 +35,10 @@ description: >-
    - 확인되지 않은 URL을 추측하거나 꾸며내지 않는다.
 6. **긴 표·리포트는 `.md` 첨부 병행 (`full_markdown_report`)**
    - 비교표(Markdown Table)나 3,500자 이상의 심층 리서치 결과는 요약 본문을 스레드 Markdown으로 깔끔히 올리고, 전체 표·원문은 `full_markdown_report`로 `.md` 파일을 함께 첨부한다. (Discord 네이티브 `.md` 미리보기에서 표가 깔끔하게 렌더링됨)
-7. **스레드/채널 상호 매핑 링크 (`<#ID>`) · 수정(`edit_message`) · 안전 삭제 (`delete_target`)**
+7. **스레드/채널 상호 매핑 링크 (`<#ID>`) · 수정(`edit_message`) · 2단계 안전 삭제 (`delete_target`)**
    - 다른 채널이나 스레드를 글 안에서 참조·매핑할 때는 일반 URL 대신 `list_channels`/`list_threads`가 반환한 **디스코드 네이티브 멘션(`<\#ID>`)**을 우선 사용해 클릭 가능한 링크로 연결한다.
    - 기존 봇 메시지를 고치거나 스레드 제목을 바꿀 때는 삭제 후 재업로드 대신 `edit_message`를 사용한다 (`dry_run=true`로 미리보기 가능).
-   - 스레드나 메시지를 지울 때는 반드시 `delete_target`을 **`confirm=false`**로 먼저 확인하고, 사용자 의도가 명확할 때만 `confirm=true`로 삭제한다.
+   - **삭제 2단계 승인 강제 (항상 허용 상태여도 필수)**: `delete_target`은 파괴적 작업(`destructiveHint: true`)이다. 절대 한 턴에 미리보기와 삭제를 연달아 실행하지 않는다. ① 먼저 `confirm=false`로 대상과 1회용 `confirmation_token`을 받아온 뒤, ② **채팅에서 사용자에게 정확한 삭제 대상을 보여주고 승인 답장(`응`/`삭제해줘`)을 받은 다음 턴에만** `confirm=true` + `confirmation_token`으로 삭제를 실행한다.
 
 ## 표준 실행 파이프라인
 

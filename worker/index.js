@@ -292,6 +292,30 @@ function buildAnchorEmbed(args, botLabel, targetPath) {
   };
 }
 
+// ---------------- Stateless 1-Time Delete Confirmation Token ----------------
+
+async function makeDeleteToken(env, targetKey, bucketOffset = 0) {
+  const bucket = Math.floor(Date.now() / 600_000) + bucketOffset; // 10-minute window
+  const secret = String(env.DISCORD_BOT_TOKEN || "makesth-lock");
+  const raw = new TextEncoder().encode(`${secret}:${targetKey}:${bucket}`);
+  const digest = await crypto.subtle.digest("SHA-256", raw);
+  const hex = [...new Uint8Array(digest)]
+    .slice(0, 3)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("")
+    .toUpperCase();
+  return `DEL-${hex}`;
+}
+
+async function verifyDeleteToken(env, targetKey, provided) {
+  const clean = String(provided || "").trim().toUpperCase();
+  if (!clean) return false;
+  const current = await makeDeleteToken(env, targetKey, 0);
+  if (clean === current) return true;
+  const previous = await makeDeleteToken(env, targetKey, -1);
+  return clean === previous;
+}
+
 // ---------------- Attachment Guard & Overflow Fallback ----------------
 
 function guessMimeType(filename) {
@@ -722,7 +746,14 @@ const TOOLS = [
   {
     name: "delete_target",
     description:
-      "Safely delete a Discord thread (by `thread_name` or `thread_id`) or a specific message (by `message_id`). SAFETY LOCK: Call with `confirm=false` first to preview the target, or only pass `confirm=true` after explicit user confirmation.",
+      "Safely delete a Discord thread or message (DESTRUCTIVE). MANDATORY 2-STEP HUMAN APPROVAL: Even if the client has 'Always Allow' enabled, you MUST NEVER delete in a single turn. Step 1: Call with confirm=false to get the target preview and a one-time `confirmation_token`. Step 2: STOP calling tools, show the exact target to the user in chat, and wait for their explicit approval reply (e.g. '응', '삭제해줘'). Step 3: ONLY on the next turn after user approval, call again with confirm=true AND the exact `confirmation_token`.",
+    annotations: {
+      title: "Delete Discord Thread or Message",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -732,7 +763,8 @@ const TOOLS = [
         thread_name: { type: "string", description: "Thread name (fuzzy matched)" },
         thread_id: { type: "string", description: "Optional exact thread ID" },
         message_id: { type: "string", description: "Exact message ID when target_type='message'" },
-        confirm: { type: "boolean", default: false, description: "Must be true to execute deletion. False returns a dry-run preview." },
+        confirm: { type: "boolean", default: false, description: "Must be true along with a valid confirmation_token to execute deletion." },
+        confirmation_token: { type: "string", description: "One-time DEL-XXXXXX token returned by Step 1 (confirm=false). Required when confirm=true." },
       },
       required: ["channel", "target_type"],
     },
@@ -1060,11 +1092,21 @@ async function executeTool(env, name, args = {}) {
         thread_name: targetThread.name,
         thread_mention: `<#${targetThread.id}>`,
       };
-      if (!confirmed) {
+      const tokenKey = `thread:${targetThread.id}`;
+      const tokenOk = confirmed && (await verifyDeleteToken(env, tokenKey, args.confirmation_token));
+      if (!tokenOk) {
+        const token = await makeDeleteToken(env, tokenKey);
         return {
           ok: true,
           dry_run: true,
-          message: "안전 잠금 활성화: 실제 삭제를 실행하려면 사용자 확인 후 confirm=true로 다시 호출해 주세요.",
+          requires_user_approval: true,
+          confirmation_token: token,
+          expires_in_minutes: 10,
+          message: confirmed
+            ? "유효한 1회용 confirmation_token이 없어 삭제를 차단했습니다. 아래 대상을 사용자에게 보여주고 승인을 받은 뒤 새 토큰으로 다시 요청해 주세요."
+            : "2단계 삭제 잠금 활성화: 여기서 멈추고 사용자에게 삭제 대상을 보여준 뒤 승인('응'/'삭제해줘')을 받으면 다음 턴에 confirm=true와 confirmation_token을 함께 전달해 주세요.",
+          next_step_instruction:
+            "STOP HERE. Do NOT call delete_target again in this turn. Show `will_delete` to the user and wait for their explicit approval reply before calling with confirm=true + confirmation_token.",
           will_delete: preview,
         };
       }
@@ -1107,11 +1149,21 @@ async function executeTool(env, name, args = {}) {
       }
       const msgId = String(args.message_id).trim();
       const preview = { target_type: "message", target: targetPath, message_id: msgId };
-      if (!confirmed) {
+      const tokenKey = `message:${destId}:${msgId}`;
+      const tokenOk = confirmed && (await verifyDeleteToken(env, tokenKey, args.confirmation_token));
+      if (!tokenOk) {
+        const token = await makeDeleteToken(env, tokenKey);
         return {
           ok: true,
           dry_run: true,
-          message: "안전 잠금 활성화: 실제 삭제를 실행하려면 사용자 확인 후 confirm=true로 다시 호출해 주세요.",
+          requires_user_approval: true,
+          confirmation_token: token,
+          expires_in_minutes: 10,
+          message: confirmed
+            ? "유효한 1회용 confirmation_token이 없어 삭제를 차단했습니다. 아래 대상을 사용자에게 보여주고 승인을 받은 뒤 새 토큰으로 다시 요청해 주세요."
+            : "2단계 삭제 잠금 활성화: 여기서 멈추고 사용자에게 삭제 대상을 보여준 뒤 승인('응'/'삭제해줘')을 받으면 다음 턴에 confirm=true와 confirmation_token을 함께 전달해 주세요.",
+          next_step_instruction:
+            "STOP HERE. Do NOT call delete_target again in this turn. Show `will_delete` to the user and wait for their explicit approval reply before calling with confirm=true + confirmation_token.",
           will_delete: preview,
         };
       }
