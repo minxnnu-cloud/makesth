@@ -736,6 +736,25 @@ const TOOLS = [
       required: ["channel", "target_type"],
     },
   },
+  {
+    name: "edit_message",
+    description:
+      "Edit an existing bot message in place (`message_id` + `new_content`, auto-truncated < 1,950 chars) and/or rename a thread (`new_thread_name`). Supports `dry_run=true` preview. Prefer this over deleting and re-posting.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        category: { type: "string", description: "Optional Discord category name" },
+        channel: { type: "string", description: "Discord channel name containing the message or thread" },
+        thread_name: { type: "string", description: "Optional thread name (fuzzy matched)" },
+        thread_id: { type: "string", description: "Optional exact thread ID" },
+        message_id: { type: "string", description: "Exact message ID to edit (required when new_content is provided)" },
+        new_content: { type: "string", description: "Replacement Markdown content (< 1,950 chars)" },
+        new_thread_name: { type: "string", description: "Optional new name for the target thread (max 100 chars)" },
+        dry_run: { type: "boolean", default: false, description: "If true, returns a preview without modifying Discord." },
+      },
+      required: ["channel"],
+    },
+  },
 ];
 
 // ---------------- Tool Execution ----------------
@@ -1093,6 +1112,71 @@ async function executeTool(env, name, args = {}) {
     }
 
     return { ok: false, status: "invalid_target_type", error: "target_type은 'thread' 또는 'message'여야 합니다." };
+  }
+
+  if (name === "edit_message") {
+    const res = await resolveChannel(env, args.category, args.channel);
+    if (res.error) return res.error;
+    let destId = res.channel.id;
+    let targetPath = `${res.channel.category_name} / #${res.channel.name}`;
+
+    if (args.thread_id && String(args.thread_id).trim()) {
+      destId = String(args.thread_id).trim();
+      targetPath += ` > 🧵 ${destId}`;
+    } else if (args.thread_name && String(args.thread_name).trim()) {
+      const { all } = await listChannelThreads(env, res.channel.id);
+      const tRes = resolveNamedItem(args.thread_name, all);
+      if (tRes.status !== "matched") {
+        return {
+          ok: false,
+          status: tRes.status,
+          error: tRes.message,
+          available_threads: all.slice(0, 15).map((t) => ({ id: t.id, name: t.name, mention: `<#${t.id}>` })),
+        };
+      }
+      destId = tRes.matched.id;
+      targetPath += ` > 🧵 ${tRes.matched.name}`;
+    }
+
+    const hasContent = args.new_content !== undefined && args.new_content !== null && String(args.new_content).trim() !== "";
+    const hasRename = Boolean(args.new_thread_name && String(args.new_thread_name).trim());
+    if (!hasContent && !hasRename) {
+      return { ok: false, status: "nothing_to_edit", error: "new_content 또는 new_thread_name 중 하나 이상을 입력해 주세요." };
+    }
+    if (hasContent && (!args.message_id || !String(args.message_id).trim())) {
+      return { ok: false, status: "missing_message_id", error: "메시지를 수정하려면 message_id가 필요합니다." };
+    }
+
+    const nextContent = hasContent ? truncate(String(args.new_content).trim(), MAX_MESSAGE_CONTENT) : null;
+    const nextThreadName = hasRename ? truncate(String(args.new_thread_name).trim(), 100) : null;
+
+    if (args.dry_run) {
+      return {
+        ok: true,
+        dry_run: true,
+        target: targetPath,
+        message_id: args.message_id || null,
+        preview_content: nextContent,
+        new_thread_name: nextThreadName,
+      };
+    }
+
+    const result = { ok: true, target: targetPath, thread_id: destId, thread_mention: `<#${destId}>` };
+    if (hasContent) {
+      const msgId = String(args.message_id).trim();
+      const updated = await discordRequest(env, "PATCH", `/channels/${destId}/messages/${msgId}`, {
+        jsonBody: { content: nextContent, flags: FLAG_SUPPRESS_EMBEDS },
+      });
+      result.edited_message_id = updated.id;
+      result.message_url = `https://discord.com/channels/${env.DISCORD_GUILD_ID}/${destId}/${updated.id}`;
+    }
+    if (hasRename) {
+      const renamed = await discordRequest(env, "PATCH", `/channels/${destId}`, {
+        jsonBody: { name: nextThreadName },
+      });
+      result.renamed_thread = renamed.name;
+    }
+    return result;
   }
 
   throw new Error(`Unknown tool: ${name}`);
