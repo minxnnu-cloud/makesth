@@ -485,6 +485,582 @@ async function resolveAttachments(rawAttachments, legacyMarkdownReport, title) {
   return { attachments: list };
 }
 
+// ---------------- Zero-Dependency Attachment Text Extractors (HWP / HWPX / DOCX / Text) ----------------
+
+async function inflateBytes(uint8, format = "deflate-raw") {
+  const ds = new DecompressionStream(format);
+  const stream = new Blob([uint8]).stream().pipeThrough(ds);
+  const buf = await new Response(stream).arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+function decodeXmlEntities(str) {
+  return String(str || "")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+function parseZipDirectory(uint8) {
+  const view = new DataView(uint8.buffer, uint8.byteOffset, uint8.byteLength);
+  let eocd = -1;
+  const minPos = Math.max(0, uint8.byteLength - 65557);
+  for (let i = uint8.byteLength - 22; i >= minPos; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error("유효한 ZIP(HWPX/DOCX) 구조가 아닙니다.");
+
+  const cdCount = view.getUint16(eocd + 10, true);
+  let pos = view.getUint32(eocd + 16, true);
+  const decoder = new TextDecoder("utf-8");
+  const entries = [];
+
+  for (let i = 0; i < cdCount && pos + 46 <= uint8.byteLength; i++) {
+    if (view.getUint32(pos, true) !== 0x02014b50) break;
+    const method = view.getUint16(pos + 10, true);
+    const compSize = view.getUint32(pos + 20, true);
+    const nameLen = view.getUint16(pos + 28, true);
+    const extraLen = view.getUint16(pos + 30, true);
+    const commentLen = view.getUint16(pos + 32, true);
+    const localOffset = view.getUint32(pos + 42, true);
+    const name = decoder.decode(uint8.subarray(pos + 46, pos + 46 + nameLen));
+    entries.push({ name, method, compSize, localOffset });
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+
+  async function readEntry(entry) {
+    const off = entry.localOffset;
+    if (off + 30 > uint8.byteLength || view.getUint32(off, true) !== 0x04034b50) {
+      throw new Error(`ZIP 로컬 헤더 손상: ${entry.name}`);
+    }
+    const nLen = view.getUint16(off + 26, true);
+    const eLen = view.getUint16(off + 28, true);
+    const dataStart = off + 30 + nLen + eLen;
+    const raw = uint8.subarray(dataStart, dataStart + entry.compSize);
+    if (entry.method === 0) return raw;
+    if (entry.method === 8) return inflateBytes(raw, "deflate-raw");
+    throw new Error(`지원하지 않는 ZIP 압축 방식(${entry.method}): ${entry.name}`);
+  }
+
+  return { entries, readEntry };
+}
+
+async function extractHwpxText(uint8) {
+  const { entries, readEntry } = parseZipDirectory(uint8);
+  const sections = entries
+    .filter((e) => /^contents\/section\d+\.xml$/i.test(e.name))
+    .sort((a, b) => {
+      const na = parseInt(a.name.match(/(\d+)/)?.[1] || "0", 10);
+      const nb = parseInt(b.name.match(/(\d+)/)?.[1] || "0", 10);
+      return na - nb;
+    });
+  if (!sections.length) return { format: "hwpx", text: "" };
+
+  const decoder = new TextDecoder("utf-8");
+  const out = [];
+  for (const sec of sections) {
+    const xml = decoder.decode(await readEntry(sec));
+    const cleaned = decodeXmlEntities(
+      xml
+        .replace(/<\/(?:hp:)?p>/gi, "\n")
+        .replace(/<(?:hp:)?lineBreak\b[^>]*\/?>/gi, "\n")
+        .replace(/<\/(?:hp:)?tc>/gi, "\t")
+        .replace(/<[^>]+>/g, "")
+    )
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    if (cleaned) out.push(cleaned);
+  }
+  return { format: "hwpx", section_count: sections.length, text: out.join("\n\n") };
+}
+
+async function extractDocxText(uint8) {
+  const { entries, readEntry } = parseZipDirectory(uint8);
+  const docEntry = entries.find((e) => /^word\/document\.xml$/i.test(e.name));
+  if (!docEntry) return { format: "docx", text: "" };
+  const xml = new TextDecoder("utf-8").decode(await readEntry(docEntry));
+  const cleaned = decodeXmlEntities(
+    xml
+      .replace(/<\/w:p>/gi, "\n")
+      .replace(/<w:br\b[^>]*\/?>/gi, "\n")
+      .replace(/<w:tab\b[^>]*\/?>/gi, "\t")
+      .replace(/<\/w:tc>/gi, "\t")
+      .replace(/<[^>]+>/g, "")
+  )
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return { format: "docx", text: cleaned };
+}
+
+const HWP_EXT_CTRL = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]);
+
+function decodeHwpSectionRecords(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let pos = 0;
+  const paragraphs = [];
+
+  while (pos + 4 <= bytes.byteLength) {
+    const header = view.getUint32(pos, true);
+    pos += 4;
+    const tagId = header & 0x3ff;
+    let size = (header >>> 20) & 0xfff;
+    if (size === 0xfff) {
+      if (pos + 4 > bytes.byteLength) break;
+      size = view.getUint32(pos, true);
+      pos += 4;
+    }
+    if (pos + size > bytes.byteLength) break;
+
+    // HWPTAG_PARA_TEXT = 67
+    if (tagId === 67 && size >= 2) {
+      let line = "";
+      let i = 0;
+      while (i + 1 < size) {
+        const code = view.getUint16(pos + i, true);
+        i += 2;
+        if (code === 0) continue;
+        if (code === 9) {
+          line += "\t";
+          i += 14;
+          continue;
+        }
+        if (HWP_EXT_CTRL.has(code)) {
+          i += 14;
+          continue;
+        }
+        if (code === 10 || code === 13) {
+          line += "\n";
+        } else if (code === 24) {
+          line += "-";
+        } else if (code === 30 || code === 31) {
+          line += " ";
+        } else if (code >= 32) {
+          line += String.fromCharCode(code);
+        }
+      }
+      const trimmed = line.replace(/[ \t]+\n/g, "\n").trim();
+      if (trimmed) paragraphs.push(trimmed);
+    }
+    pos += size;
+  }
+
+  return paragraphs.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+async function extractHwpText(uint8) {
+  if (
+    uint8.byteLength < 512 ||
+    uint8[0] !== 0xd0 ||
+    uint8[1] !== 0xcf ||
+    uint8[2] !== 0x11 ||
+    uint8[3] !== 0xe0
+  ) {
+    // Some .hwp files are actually HWPX (ZIP) renamed to .hwp
+    if (uint8.byteLength >= 4 && uint8[0] === 0x50 && uint8[1] === 0x4b) {
+      return extractHwpxText(uint8);
+    }
+    throw new Error("유효한 HWP 5.0(OLE2) 파일 형식이 아닙니다.");
+  }
+
+  const view = new DataView(uint8.buffer, uint8.byteOffset, uint8.byteLength);
+  const sectorShift = view.getUint16(30, true);
+  const miniSectorShift = view.getUint16(32, true);
+  const sectorSize = 1 << sectorShift;
+  const miniSectorSize = 1 << miniSectorShift;
+  const firstDirSector = view.getUint32(48, true);
+  const miniStreamCutoff = view.getUint32(56, true) || 4096;
+  const firstMiniFatSector = view.getUint32(60, true);
+  const firstDifatSector = view.getUint32(68, true);
+  const numDifatSectors = view.getUint32(72, true);
+  const END_OF_CHAIN = 0xfffffffe;
+  const FREE_SECT = 0xffffffff;
+
+  const fatSectorIds = [];
+  for (let i = 0; i < 109; i++) {
+    const s = view.getUint32(76 + i * 4, true);
+    if (s < END_OF_CHAIN) fatSectorIds.push(s);
+  }
+  let difatSec = firstDifatSector;
+  for (let d = 0; d < numDifatSectors && difatSec < END_OF_CHAIN; d++) {
+    const off = (difatSec + 1) * sectorSize;
+    if (off + sectorSize > uint8.byteLength) break;
+    const count = sectorSize / 4 - 1;
+    for (let i = 0; i < count; i++) {
+      const s = view.getUint32(off + i * 4, true);
+      if (s < END_OF_CHAIN) fatSectorIds.push(s);
+    }
+    difatSec = view.getUint32(off + count * 4, true);
+  }
+
+  const fat = [];
+  for (const s of fatSectorIds) {
+    const off = (s + 1) * sectorSize;
+    if (off + sectorSize > uint8.byteLength) break;
+    for (let i = 0; i < sectorSize; i += 4) {
+      fat.push(view.getUint32(off + i, true));
+    }
+  }
+
+  function readFatChain(startSec) {
+    const chunks = [];
+    const seen = new Set();
+    let cur = startSec;
+    while (cur < END_OF_CHAIN && cur !== FREE_SECT && !seen.has(cur)) {
+      seen.add(cur);
+      const off = (cur + 1) * sectorSize;
+      if (off + sectorSize > uint8.byteLength) {
+        if (off < uint8.byteLength) chunks.push(uint8.subarray(off));
+        break;
+      }
+      chunks.push(uint8.subarray(off, off + sectorSize));
+      cur = fat[cur] ?? END_OF_CHAIN;
+    }
+    const total = chunks.reduce((n, c) => n + c.byteLength, 0);
+    const out = new Uint8Array(total);
+    let p = 0;
+    for (const c of chunks) {
+      out.set(c, p);
+      p += c.byteLength;
+    }
+    return out;
+  }
+
+  const dirBytes = readFatChain(firstDirSector);
+  const dirView = new DataView(dirBytes.buffer, dirBytes.byteOffset, dirBytes.byteLength);
+  const nameDecoder = new TextDecoder("utf-16le");
+  const entries = [];
+  for (let off = 0; off + 128 <= dirBytes.byteLength; off += 128) {
+    const nameLen = dirView.getUint16(off + 64, true);
+    const type = dirBytes[off + 66];
+    if (type === 0) continue;
+    const rawNameLen = Math.max(0, Math.min(nameLen - 2, 62));
+    const name = nameDecoder.decode(dirBytes.subarray(off, off + rawNameLen));
+    const startSec = dirView.getUint32(off + 116, true);
+    const size = dirView.getUint32(off + 120, true);
+    entries.push({ name, type, startSec, size });
+  }
+
+  const rootEntry = entries.find((e) => e.type === 5);
+  const miniStream = rootEntry ? readFatChain(rootEntry.startSec).subarray(0, rootEntry.size) : new Uint8Array(0);
+  const miniFatBytes = firstMiniFatSector < END_OF_CHAIN ? readFatChain(firstMiniFatSector) : new Uint8Array(0);
+  const miniFatView = new DataView(miniFatBytes.buffer, miniFatBytes.byteOffset, miniFatBytes.byteLength);
+  const miniFat = [];
+  for (let i = 0; i + 4 <= miniFatBytes.byteLength; i += 4) {
+    miniFat.push(miniFatView.getUint32(i, true));
+  }
+
+  function readStream(entry) {
+    if (!entry || entry.size === 0) return new Uint8Array(0);
+    if (entry.type !== 5 && entry.size < miniStreamCutoff) {
+      const chunks = [];
+      const seen = new Set();
+      let cur = entry.startSec;
+      while (cur < END_OF_CHAIN && cur !== FREE_SECT && !seen.has(cur)) {
+        seen.add(cur);
+        const off = cur * miniSectorSize;
+        if (off >= miniStream.byteLength) break;
+        chunks.push(miniStream.subarray(off, Math.min(off + miniSectorSize, miniStream.byteLength)));
+        cur = miniFat[cur] ?? END_OF_CHAIN;
+      }
+      const total = chunks.reduce((n, c) => n + c.byteLength, 0);
+      const out = new Uint8Array(total);
+      let p = 0;
+      for (const c of chunks) {
+        out.set(c, p);
+        p += c.byteLength;
+      }
+      return out.subarray(0, entry.size);
+    }
+    return readFatChain(entry.startSec).subarray(0, entry.size);
+  }
+
+  const fileHeader = entries.find((e) => e.name === "FileHeader");
+  let isCompressed = true;
+  let isEncrypted = false;
+  if (fileHeader) {
+    const fhBytes = readStream(fileHeader);
+    if (fhBytes.byteLength >= 40) {
+      const flags = new DataView(fhBytes.buffer, fhBytes.byteOffset, fhBytes.byteLength).getUint32(36, true);
+      isCompressed = (flags & 0x01) !== 0;
+      isEncrypted = (flags & 0x02) !== 0;
+    }
+  }
+  if (isEncrypted) {
+    return {
+      format: "hwp",
+      encrypted: true,
+      text: "",
+      note: "암호가 걸린 .hwp 파일이라 본문을 복호화할 수 없습니다. 암호를 해제하거나 PDF/TXT로 변환해 올려주세요.",
+    };
+  }
+
+  const sectionEntries = entries
+    .filter((e) => e.type === 2 && /^Section\d+$/i.test(e.name))
+    .sort((a, b) => parseInt(a.name.slice(7), 10) - parseInt(b.name.slice(7), 10));
+
+  const texts = [];
+  for (const sec of sectionEntries) {
+    let raw = readStream(sec);
+    if (isCompressed && raw.byteLength > 0) {
+      try {
+        raw = await inflateBytes(raw, "deflate-raw");
+      } catch {
+        try {
+          raw = await inflateBytes(raw, "deflate");
+        } catch {
+          // Leave uncompressed if inflate fails
+        }
+      }
+    }
+    const secText = decodeHwpSectionRecords(raw);
+    if (secText) texts.push(secText);
+  }
+
+  let finalText = texts.join("\n\n").trim();
+  let source = "BodyText";
+  if (!finalText) {
+    const prv = entries.find((e) => e.name === "PrvText");
+    if (prv) {
+      finalText = new TextDecoder("utf-16le").decode(readStream(prv)).replace(/\u0000/g, "").trim();
+      source = "PrvText";
+    }
+  }
+
+  return { format: "hwp", section_count: sectionEntries.length, extracted_from: source, text: finalText };
+}
+
+function bytesToBase64(uint8) {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < uint8.byteLength; i += chunkSize) {
+    binary += String.fromCharCode(...uint8.subarray(i, Math.min(i + chunkSize, uint8.byteLength)));
+  }
+  return btoa(binary);
+}
+
+function decodePdfLiteral(raw) {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "\\" && i + 1 < raw.length) {
+      const next = raw[++i];
+      if (next === "n") out += "\n";
+      else if (next === "r") out += "\r";
+      else if (next === "t") out += "\t";
+      else if (next === "b") out += "\b";
+      else if (next === "f") out += "\f";
+      else if (next === "(" || next === ")" || next === "\\") out += next;
+      else if (/[0-7]/.test(next)) {
+        let oct = next;
+        while (oct.length < 3 && i + 1 < raw.length && /[0-7]/.test(raw[i + 1])) oct += raw[++i];
+        out += String.fromCharCode(parseInt(oct, 8));
+      } else {
+        out += next;
+      }
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function decodePdfHex(hexStr, cmap) {
+  const clean = hexStr.replace(/\s+/g, "").toUpperCase();
+  if (!clean) return "";
+  if (cmap && cmap.size) {
+    let out = "";
+    const step = clean.length % 4 === 0 ? 4 : 2;
+    for (let i = 0; i + step <= clean.length; i += step) {
+      const key = clean.slice(i, i + step);
+      if (cmap.has(key)) out += cmap.get(key);
+      else if (step === 4) {
+        const cp = parseInt(key, 16);
+        if (cp >= 32) out += String.fromCharCode(cp);
+      }
+    }
+    if (out) return out;
+  }
+  if (clean.startsWith("FEFF")) {
+    let out = "";
+    for (let i = 4; i + 4 <= clean.length; i += 4) {
+      out += String.fromCharCode(parseInt(clean.slice(i, i + 4), 16));
+    }
+    return out;
+  }
+  if (clean.length % 4 === 0) {
+    let out = "";
+    for (let i = 0; i + 4 <= clean.length; i += 4) {
+      const cp = parseInt(clean.slice(i, i + 4), 16);
+      if (cp >= 32) out += String.fromCharCode(cp);
+    }
+    if (out) return out;
+  }
+  let out = "";
+  for (let i = 0; i + 2 <= clean.length; i += 2) {
+    const cp = parseInt(clean.slice(i, i + 2), 16);
+    if (cp >= 32) out += String.fromCharCode(cp);
+  }
+  return out;
+}
+
+function parsePdfToUnicodeCMap(text, cmap) {
+  const bfcharBlocks = text.match(/beginbfchar[\s\S]*?endbfchar/g) || [];
+  for (const blk of bfcharBlocks) {
+    const matches = blk.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g);
+    for (const m of matches) {
+      const src = m[1].toUpperCase();
+      const dstHex = m[2].toUpperCase();
+      let dst = "";
+      for (let i = 0; i + 4 <= dstHex.length; i += 4) {
+        dst += String.fromCharCode(parseInt(dstHex.slice(i, i + 4), 16));
+      }
+      if (dst) cmap.set(src, dst);
+    }
+  }
+  const bfrangeBlocks = text.match(/beginbfrange[\s\S]*?endbfrange/g) || [];
+  for (const blk of bfrangeBlocks) {
+    const matches = blk.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g);
+    for (const m of matches) {
+      const start = parseInt(m[1], 16);
+      const end = parseInt(m[2], 16);
+      let dstCode = parseInt(m[3], 16);
+      const pad = m[1].length;
+      for (let c = start; c <= end && c - start < 512; c++) {
+        cmap.set(c.toString(16).toUpperCase().padStart(pad, "0"), String.fromCharCode(dstCode++));
+      }
+    }
+  }
+}
+
+async function extractPdfText(uint8) {
+  const latin1 = new TextDecoder("latin1").decode(uint8);
+  const streams = [];
+  const cmap = new Map();
+
+  let searchPos = 0;
+  while (searchPos < latin1.length) {
+    const sIdx = latin1.indexOf("stream", searchPos);
+    if (sIdx < 0) break;
+    const dictWindow = latin1.slice(Math.max(0, sIdx - 400), sIdx);
+    let dataStart = sIdx + 6;
+    if (latin1[dataStart] === "\r" && latin1[dataStart + 1] === "\n") dataStart += 2;
+    else if (latin1[dataStart] === "\n" || latin1[dataStart] === "\r") dataStart += 1;
+
+    const eIdx = latin1.indexOf("endstream", dataStart);
+    if (eIdx < 0) break;
+    let dataEnd = eIdx;
+    while (dataEnd > dataStart && (latin1[dataEnd - 1] === "\n" || latin1[dataEnd - 1] === "\r")) dataEnd--;
+    searchPos = eIdx + 9;
+
+    if (/\/Subtype\s*\/Image\b/.test(dictWindow)) continue;
+    const rawBytes = uint8.subarray(dataStart, dataEnd);
+    let decodedBytes = rawBytes;
+    if (/\/FlateDecode\b/.test(dictWindow)) {
+      try {
+        decodedBytes = await inflateBytes(rawBytes, "deflate");
+      } catch {
+        try {
+          decodedBytes = await inflateBytes(rawBytes, "deflate-raw");
+        } catch {
+          continue;
+        }
+      }
+    }
+    const streamStr = new TextDecoder("latin1").decode(decodedBytes);
+    if (streamStr.includes("beginbfchar") || streamStr.includes("beginbfrange")) {
+      parsePdfToUnicodeCMap(streamStr, cmap);
+    }
+    if (streamStr.includes("BT") && streamStr.includes("ET")) {
+      streams.push(streamStr);
+    }
+  }
+
+  const lines = [];
+  for (const st of streams) {
+    const btBlocks = st.match(/BT[\s\S]*?ET/g) || [];
+    for (const blk of btBlocks) {
+      let piece = "";
+      const tokenRe = /\((?:\\.|[^\\()])*\)\s*Tj|<([0-9A-Fa-f\s]+)>\s*Tj|\[([\s\S]*?)\]\s*TJ/g;
+      let m;
+      while ((m = tokenRe.exec(blk)) !== null) {
+        if (m[0].endsWith("Tj") && m[0].startsWith("(")) {
+          piece += decodePdfLiteral(m[0].slice(1, m[0].lastIndexOf(")")));
+        } else if (m[1] !== undefined) {
+          piece += decodePdfHex(m[1], cmap);
+        } else if (m[2] !== undefined) {
+          const innerRe = /\((?:\\.|[^\\()])*\)|<([0-9A-Fa-f\s]+)>/g;
+          let im;
+          while ((im = innerRe.exec(m[2])) !== null) {
+            if (im[0].startsWith("(")) piece += decodePdfLiteral(im[0].slice(1, -1));
+            else if (im[1] !== undefined) piece += decodePdfHex(im[1], cmap);
+          }
+        }
+      }
+      const cleaned = piece.replace(/\s+/g, " ").trim();
+      if (cleaned) lines.push(cleaned);
+    }
+  }
+
+  const finalText = lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  return {
+    format: "pdf",
+    text: finalText,
+    note: finalText
+      ? undefined
+      : "텍스트 레이어를 추출하지 못했습니다(스캔/이미지 기반 PDF이거나 특수 폰트 인코딩일 수 있습니다).",
+  };
+}
+
+const IMAGE_MIME_MAP = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+};
+
+async function extractAttachmentText(filename, bytes) {
+  const ext = String(filename || "").toLowerCase().split(".").pop();
+  if (IMAGE_MIME_MAP[ext]) {
+    if (bytes.byteLength > 5_242_880) {
+      return {
+        format: ext,
+        unsupported: true,
+        text: "",
+        note: "이미지가 5 MB를 초과해 MCP 이미지 응답으로 직접 전달할 수 없습니다. 해상도를 줄여 올려주세요.",
+      };
+    }
+    return {
+      format: ext,
+      is_image: true,
+      mime_type: IMAGE_MIME_MAP[ext],
+      base64: bytesToBase64(bytes),
+    };
+  }
+  if (ext === "hwp") return extractHwpText(bytes);
+  if (ext === "hwpx") return extractHwpxText(bytes);
+  if (ext === "docx") return extractDocxText(bytes);
+  if (ext === "pdf") return extractPdfText(bytes);
+  if (["txt", "md", "csv", "json", "py", "js", "ts", "html", "xml", "yml", "yaml", "log", "r", "sql"].includes(ext)) {
+    return { format: ext, text: new TextDecoder("utf-8").decode(bytes) };
+  }
+  return {
+    format: ext || "unknown",
+    unsupported: true,
+    text: "",
+    note: `'.${ext}' 형식은 Workers 직접 읽기를 지원하지 않습니다. (.hwp, .hwpx, .docx, .pdf, .png/.jpg/.webp/.gif, .md/.txt/.csv/.json 지원)`,
+  };
+}
+
 // ---------------- Discord REST v10 ----------------
 
 async function discordRequest(env, method, path, { jsonBody, attachment, attachments } = {}) {
@@ -786,6 +1362,31 @@ const TOOLS = [
         dry_run: { type: "boolean", default: false, description: "If true, returns a preview without modifying Discord." },
       },
       required: ["channel"],
+    },
+  },
+  {
+    name: "read_attachment",
+    description:
+      "Read Discord file attachments directly inside Cloudflare Workers: extracts plain text from .hwp, .hwpx, .docx, .pdf, .md, .txt, .csv, .json, .py, .html files, and returns native MCP image content for .png, .jpg, .jpeg, .webp, .gif images so you can visually inspect them. PREFER passing `channel` + `filename` (and optional `category`/`thread_name`/`message_id`) so the Worker resolves the attachment URL server-side without URL-policy blocks. Supports `offset` and `max_chars` pagination for long documents.",
+    annotations: {
+      title: "Read Discord Attachment (.hwp/.hwpx/.docx/.pdf/images/text)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        category: { type: "string", description: "Optional Discord category name" },
+        channel: { type: "string", description: "Discord channel name (e.g. '파일공유', '토론', '자료실')" },
+        thread_name: { type: "string", description: "Optional thread name inside the channel" },
+        message_id: { type: "string", description: "Optional exact message ID containing the attachment" },
+        filename: { type: "string", description: "Attachment filename (exact or partial match, e.g. 'AI_.hwp', 'report.pdf', 'chart.png'). If omitted, reads the latest attachment." },
+        attachment_url: { type: "string", description: "Optional direct attachment URL if not resolving via channel/filename" },
+        offset: { type: "integer", minimum: 0, default: 0, description: "Character offset for paginating long extracted text" },
+        max_chars: { type: "integer", minimum: 500, maximum: 30000, default: 15000, description: "Maximum characters to return per call" },
+      },
     },
   },
 ];
@@ -1269,6 +1870,146 @@ async function executeTool(env, name, args = {}) {
     return result;
   }
 
+  if (name === "read_attachment") {
+    let fileUrl = args.attachment_url ? String(args.attachment_url).trim() : "";
+    let filename = args.filename ? String(args.filename).trim() : "";
+    let targetLabel = fileUrl ? "direct_url" : "";
+    let sourceMessageId = args.message_id ? String(args.message_id).trim() : null;
+
+    if (!fileUrl) {
+      if (!args.channel || !String(args.channel).trim()) {
+        return { ok: false, status: "missing_target", error: "channel 또는 attachment_url 중 하나를 지정해 주세요." };
+      }
+      const res = await resolveChannel(env, args.category, args.channel);
+      if (res.error) return res.error;
+      let destId = res.channel.id;
+      targetLabel = `${res.channel.category_name} / #${res.channel.name}`;
+
+      if (args.thread_name && String(args.thread_name).trim()) {
+        const { all } = await listChannelThreads(env, res.channel.id);
+        const tRes = resolveNamedItem(args.thread_name, all);
+        if (tRes.status !== "matched") {
+          return {
+            ok: false,
+            status: tRes.status,
+            error: tRes.message,
+            available_threads: all.slice(0, 15).map((t) => ({ id: t.id, name: t.name, mention: `<#${t.id}>` })),
+          };
+        }
+        destId = tRes.matched.id;
+        targetLabel += ` > 🧵 ${tRes.matched.name}`;
+      }
+
+      let msgs = [];
+      if (sourceMessageId) {
+        const m = await discordRequest(env, "GET", `/channels/${destId}/messages/${sourceMessageId}`);
+        msgs = m ? [m] : [];
+      } else {
+        msgs = await discordRequest(env, "GET", `/channels/${destId}/messages?limit=50`);
+      }
+
+      const allAtts = [];
+      for (const m of msgs) {
+        for (const a of m.attachments || []) {
+          allAtts.push({ message_id: m.id, filename: a.filename, url: a.url, size: a.size });
+        }
+      }
+      if (!allAtts.length) {
+        return { ok: false, status: "no_attachments", target: targetLabel, error: "해당 채널/스레드의 최근 메시지에서 첨부파일을 찾지 못했습니다." };
+      }
+
+      let picked = allAtts[0];
+      if (filename) {
+        const q = filename.toLowerCase();
+        const exact = allAtts.find((a) => a.filename.toLowerCase() === q);
+        const partial = allAtts.find((a) => a.filename.toLowerCase().includes(q));
+        picked = exact || partial || null;
+        if (!picked) {
+          return {
+            ok: false,
+            status: "not_found",
+            target: targetLabel,
+            error: `'${filename}' 첨부파일을 찾지 못했습니다.`,
+            available_attachments: allAtts.slice(0, 20).map((a) => ({
+              message_id: a.message_id,
+              filename: a.filename,
+              size_kb: Number(((a.size || 0) / 1024).toFixed(1)),
+            })),
+          };
+        }
+      }
+      fileUrl = picked.url;
+      filename = picked.filename;
+      sourceMessageId = picked.message_id;
+    } else if (!filename) {
+      try {
+        const u = new URL(fileUrl);
+        filename = decodeURIComponent(u.pathname.split("/").pop() || "attachment");
+      } catch {
+        filename = "attachment";
+      }
+    }
+
+    const resp = await fetch(fileUrl);
+    if (!resp.ok) {
+      return { ok: false, status: "fetch_failed", filename, error: `첨부파일 다운로드 실패 (${resp.status})` };
+    }
+    const contentLength = Number(resp.headers.get("content-length") || 0);
+    if (contentLength > MAX_DISCORD_FILE_BYTES) {
+      return { ok: false, status: "file_too_large", filename, size_bytes: contentLength, error: "9.5 MB를 초과하는 첨부파일은 Worker에서 직접 읽을 수 없습니다." };
+    }
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength > MAX_DISCORD_FILE_BYTES) {
+      return { ok: false, status: "file_too_large", filename, size_bytes: buf.byteLength, error: "9.5 MB를 초과하는 첨부파일은 Worker에서 직접 읽을 수 없습니다." };
+    }
+
+    const bytes = new Uint8Array(buf);
+    const extracted = await extractAttachmentText(filename, bytes);
+
+    // Native MCP image content block so Vision-capable AIs can inspect Discord images directly
+    if (extracted.is_image) {
+      const meta = {
+        ok: true,
+        target: targetLabel,
+        message_id: sourceMessageId,
+        filename,
+        size_kb: Number((buf.byteLength / 1024).toFixed(1)),
+        format: extracted.format,
+        mime_type: extracted.mime_type,
+      };
+      return {
+        _mcp_content: [
+          { type: "text", text: JSON.stringify(meta, null, 2) },
+          { type: "image", data: extracted.base64, mimeType: extracted.mime_type },
+        ],
+      };
+    }
+
+    const fullText = extracted.text || "";
+    const offset = Math.max(0, Number(args.offset || 0));
+    const maxChars = Math.min(Math.max(Number(args.max_chars || 15000), 500), 30000);
+    const slice = fullText.slice(offset, offset + maxChars);
+    const hasMore = offset + maxChars < fullText.length;
+
+    return {
+      ok: !extracted.unsupported && !extracted.encrypted,
+      target: targetLabel,
+      message_id: sourceMessageId,
+      filename,
+      size_kb: Number((buf.byteLength / 1024).toFixed(1)),
+      format: extracted.format,
+      section_count: extracted.section_count,
+      extracted_from: extracted.extracted_from,
+      note: extracted.note,
+      total_chars: fullText.length,
+      offset,
+      returned_chars: slice.length,
+      has_more: hasMore,
+      next_offset: hasMore ? offset + maxChars : null,
+      text: slice,
+    };
+  }
+
   throw new Error(`Unknown tool: ${name}`);
 }
 
@@ -1361,6 +2102,13 @@ export default {
           callArgs.author_name = callArgs.origin_ai || "Gemini";
         }
         const result = await executeTool(env, params?.name, callArgs);
+        if (result && Array.isArray(result._mcp_content)) {
+          return jsonResponse({
+            jsonrpc: "2.0",
+            id,
+            result: { content: result._mcp_content },
+          });
+        }
         return jsonResponse({
           jsonrpc: "2.0",
           id,

@@ -39,6 +39,8 @@ description: >-
    - 다른 채널이나 스레드를 글 안에서 참조·매핑할 때는 일반 URL 대신 `list_channels`/`list_threads`가 반환한 **디스코드 네이티브 멘션(`<\#ID>`)**을 우선 사용해 클릭 가능한 링크로 연결한다.
    - 기존 봇 메시지를 고치거나 스레드 제목을 바꿀 때는 삭제 후 재업로드 대신 `edit_message`를 사용한다 (`dry_run=true`로 미리보기 가능).
    - **삭제 2단계 승인 강제 (항상 허용 상태여도 필수)**: `delete_target`은 파괴적 작업(`destructiveHint: true`)이다. 절대 한 턴에 미리보기와 삭제를 연달아 실행하지 않는다. ① 먼저 `confirm=false`로 대상과 1회용 `confirmation_token`을 받아온 뒤, ② **채팅에서 사용자에게 정확한 삭제 대상을 보여주고 승인 답장(`응`/`삭제해줘`)을 받은 다음 턴에만** `confirm=true` + `confirmation_token`으로 삭제를 실행한다.
+8. **디스코드 첨부 문서·이미지 직접 읽기 (`read_attachment`)**
+   - `#파일공유📁`나 스레드에 `.hwp`, `.hwpx`, `.docx`, `.pdf`, `.csv`, `.md`, `.txt`, `.json` 문서나 `.png`/`.jpg`/`.webp`/`.gif` 이미지가 올라와 있으면 "열 수 없다"고 하지 말고 **`read_attachment`**로 본문 텍스트나 이미지를 직접 읽어 분석한다. (URL 정책 차단을 피하기 위해 `attachment_url` 대신 `channel` + `filename`(또는 `message_id`)로 호출하는 방식을 우선 사용한다.)
 
 ## 표준 실행 파이프라인
 
