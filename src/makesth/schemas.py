@@ -58,6 +58,7 @@ class SummaryPayload(BaseModel):
     extra_sections: list[SummarySection] = Field(default_factory=list, description="데이터 지표 등 추가 커스텀 섹션")
     sources: list[SourceItem] = Field(default_factory=list, description="원본 출처 링크 목록 (리서치 시 필수 권장)")
     theme: ThemeType = Field(default="summary", description="시각 테마: summary | research | decision | alert")
+    author_name: str | None = Field(default=None, max_length=60, description="요약을 요청한 팀원 이름/닉네임 (선택)")
     origin_ai: str = Field(default="AI Assistant", max_length=60, description="요약을 작성한 AI 출처 (예: Gemini, ChatGPT)")
     full_markdown_report: str | None = Field(
         default=None,

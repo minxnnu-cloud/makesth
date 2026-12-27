@@ -322,6 +322,7 @@ async def post_summary(
     extra_sections: list[dict[str, Any]] | None = None,
     sources: list[dict[str, Any]] | None = None,
     theme: ThemeType = "summary",
+    author_name: str | None = None,
     origin_ai: str = "Gemini",
     post_mode: PostMode = "thread_markdown",
     thread_name: str | None = None,
@@ -364,6 +365,7 @@ async def post_summary(
         extra_sections=parsed_extra,
         sources=parsed_sources,
         theme=theme,
+        author_name=author_name,
         origin_ai=origin_ai,
         full_markdown_report=full_markdown_report,
     )

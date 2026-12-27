@@ -207,7 +207,8 @@ function buildMarkdownMessages(args, targetPath) {
     parts.push("### 📚 원본 출처\n" + lines.join("\n"));
   }
   const origin = args.origin_ai || "Gemini";
-  parts.push(`-# Source: ${origin} · ${targetPath}`);
+  const authorPart = args.author_name ? `✍️ 작성자: ${String(args.author_name).trim()} · ` : "";
+  parts.push(`-# ${authorPart}AI: ${origin} · ${targetPath}`);
   return splitMarkdownChunks(parts.join("\n\n"));
 }
 
@@ -215,6 +216,7 @@ function buildAnchorEmbed(args, botLabel, targetPath) {
   const badge = THEME_BADGES[args.theme] || "📝 요약";
   const color = THEME_COLORS[args.theme] || 0x5865f2;
   const meta = [];
+  if (args.author_name) meta.push(`✍️ ${String(args.author_name).trim()}`);
   if (args.key_points?.length) meta.push(`핵심 ${args.key_points.length}건`);
   if (args.action_items?.length) meta.push(`할 일 ${args.action_items.length}건`);
   if (args.sources?.length) meta.push(`출처 ${args.sources.length}건`);
@@ -411,6 +413,10 @@ const TOOLS = [
           },
         },
         theme: { type: "string", enum: ["summary", "research", "decision", "alert"], default: "summary" },
+        author_name: {
+          type: "string",
+          description: "Teammate name or nickname who requested this post (e.g. '030', '규민'). Optional if ?user= is set in MCP URL.",
+        },
         origin_ai: { type: "string", default: "Gemini" },
         post_mode: { type: "string", enum: ["thread_markdown", "markdown"], default: "thread_markdown" },
         thread_name: { type: "string", description: "Existing thread to reply to, or name for a new thread" },
@@ -663,7 +669,12 @@ export default {
       }
 
       if (method === "tools/call") {
-        const result = await executeTool(env, params?.name, params?.arguments || {});
+        const defaultUser = url.searchParams.get("user") || request.headers.get("X-Makesth-User") || "";
+        const callArgs = { ...(params?.arguments || {}) };
+        if (defaultUser && !callArgs.author_name) {
+          callArgs.author_name = defaultUser;
+        }
+        const result = await executeTool(env, params?.name, callArgs);
         return jsonResponse({
           jsonrpc: "2.0",
           id,

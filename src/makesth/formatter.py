@@ -153,7 +153,8 @@ def build_markdown_messages(
         parts.append(f"### 📚 원본 출처\n{src_lines}")
 
     today_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    parts.append(f"-# Source: {payload.origin_ai} · {target_path} · {today_str}")
+    author_prefix = f"✍️ 작성자: {payload.author_name.strip()} · " if payload.author_name else ""
+    parts.append(f"-# {author_prefix}AI: {payload.origin_ai} · {target_path} · {today_str}")
 
     full_md = "\n\n".join(parts)
     return split_markdown_chunks(full_md, limit=MAX_MESSAGE_CONTENT)
@@ -169,6 +170,8 @@ def build_thread_anchor_embed(
     badge = THEME_BADGES.get(payload.theme, "📝 요약")
     color = THEME_COLORS.get(payload.theme, 0x5865F2)
     meta_bits = []
+    if payload.author_name:
+        meta_bits.append(f"✍️ {payload.author_name.strip()}")
     if payload.key_points:
         meta_bits.append(f"핵심 {len(payload.key_points)}건")
     if payload.action_items:
