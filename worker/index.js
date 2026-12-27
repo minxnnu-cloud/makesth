@@ -674,7 +674,8 @@ const TOOLS = [
         },
         origin_ai: { type: "string", default: "Gemini" },
         post_mode: { type: "string", enum: ["thread_markdown", "markdown"], default: "thread_markdown" },
-        thread_name: { type: "string", description: "Existing thread to reply to, or name for a new thread" },
+        thread_name: { type: "string", description: "Existing active thread to reply to, or name for a new thread" },
+        force_new_thread: { type: "boolean", default: false, description: "If true, always creates a brand-new thread instead of replying to an existing thread with a similar name." },
         full_markdown_report: { type: "string", description: "Optional long Markdown report/tables attached as .md" },
         dry_run: { type: "boolean", default: false, description: "If true, resolves target channel/thread, checks attachment sizes, and returns preview without posting." },
       },
@@ -863,9 +864,9 @@ async function executeTool(env, name, args = {}) {
     const desiredThread = formatThreadName(args.thread_name || args.title);
 
     let existingThread = null;
-    if (args.thread_name && String(args.thread_name).trim()) {
-      const { all } = await listChannelThreads(env, res.channel.id);
-      const tRes = resolveNamedItem(args.thread_name, all);
+    if (!args.force_new_thread && args.thread_name && String(args.thread_name).trim()) {
+      const { active } = await listChannelThreads(env, res.channel.id);
+      const tRes = resolveNamedItem(args.thread_name, active);
       if (tRes.status === "matched") existingThread = tRes.matched;
     }
 
@@ -1069,11 +1070,18 @@ async function executeTool(env, name, args = {}) {
       }
 
       await discordRequest(env, "DELETE", `/channels/${targetThread.id}`);
+      let deletedAnchor = false;
+      try {
+        await discordRequest(env, "DELETE", `/channels/${res.channel.id}/messages/${targetThread.id}`);
+        deletedAnchor = true;
+      } catch {
+        deletedAnchor = false;
+      }
       return {
         ok: true,
         deleted: true,
+        deleted_anchor_message: deletedAnchor,
         ...preview,
-        note: "스레드를 삭제했습니다. 채널에 남은 Anchor Embed 안내 카드도 지우려면 해당 message_id로 target_type='message' 삭제를 호출해 주세요.",
       };
     }
 
