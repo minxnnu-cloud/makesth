@@ -899,7 +899,23 @@ async function executeTool(env, name, args = {}) {
     if (!args.force_new_thread && args.thread_name && String(args.thread_name).trim()) {
       const { active } = await listChannelThreads(env, res.channel.id);
       const tRes = resolveNamedItem(args.thread_name, active);
-      if (tRes.status === "matched") existingThread = tRes.matched;
+      if (tRes.status === "matched") {
+        const cand = tRes.matched;
+        let isOrphanGhost = false;
+        try {
+          const me = await discordRequest(env, "GET", "/users/@me");
+          if (cand.owner_id === me?.id) {
+            try {
+              await discordRequest(env, "GET", `/channels/${res.channel.id}/messages/${cand.id}`);
+            } catch (e) {
+              if (String(e?.message || "").includes("(404)")) isOrphanGhost = true;
+            }
+          }
+        } catch {
+          isOrphanGhost = false;
+        }
+        if (!isOrphanGhost) existingThread = cand;
+      }
     }
 
     const targetPath = existingThread
