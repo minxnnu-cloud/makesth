@@ -20,7 +20,9 @@ try:
 except ImportError:
     from mcp.server.fastmcp import FastMCP as MCPServer
 from mcp.types import ToolAnnotations
+from pydantic import StrictBool
 
+from . import workspace
 from .config import Settings
 from .discord_client import (
     CHANNEL_TYPE_GUILD_CATEGORY,
@@ -40,8 +42,8 @@ PostMode = Literal["thread_markdown", "markdown", "embed"]
 mcp = MCPServer(
     "makesth",
     instructions=(
-        "Bidirectional Discord plugin for reading channels/threads and posting "
-        "thread-organized native Markdown summaries, sourced research reports, and files."
+        "Discord plugin for reading channels/threads, posting Markdown summaries, reports "
+        "and files, and previewing or creating categories and text channels."
     ),
 )
 
@@ -50,6 +52,38 @@ _URL_RE = re.compile(r"https?://[^\s<>()\"']+")
 
 def _client() -> DiscordClient:
     return DiscordClient(Settings.from_env())
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=True))
+async def check_permissions(category: str | None = None) -> dict[str, Any]:
+    """Check bot permissions in this guild and optionally an exact, visible category."""
+    return await workspace.check_permissions(_client, category)
+
+
+_CREATE_HINTS = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True
+)
+
+
+@mcp.tool(annotations=_CREATE_HINTS)
+async def create_category(category: str, dry_run: StrictBool = True) -> dict[str, Any]:
+    """Preview creation or reuse of one exact Discord category. Use dry_run=false only when authorized."""
+    return await workspace.create(_client, category, [], dry_run, mode="category")
+
+
+@mcp.tool(annotations=_CREATE_HINTS)
+async def create_channel(category: str, channel: str, dry_run: StrictBool = True) -> dict[str, Any]:
+    """Preview a text channel under one existing category. Use dry_run=false only when authorized."""
+    return await workspace.create(_client, category, [channel], dry_run, mode="channel")
+
+
+@mcp.tool(annotations=_CREATE_HINTS)
+async def create_workspace(category: str, channels: list[str], dry_run: StrictBool = True) -> dict[str, Any]:
+    """Preview a category and 1–50 text channels. Reuse exact matches visible to the bot.
+
+    Use dry_run=false only when authorized. After partial completion, preview again before retrying.
+    """
+    return await workspace.create(_client, category, channels, dry_run, mode="workspace")
 
 
 def _organize_channel_tree(raw_channels: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:

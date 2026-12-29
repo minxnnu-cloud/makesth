@@ -5,7 +5,8 @@ description: >-
   asks to summarize a chat to a Discord category/channel, read a Discord channel or thread
   (e.g. '2026 12 27 <주제 정하기>'), collect/research data based on Discord discussions,
   or upload structured Markdown summaries, files, and verified original source URLs into
-  organized Discord threads.
+  organized Discord threads. Also supports permission checks and previewing or creating
+  Discord categories and grouped text channels for a project.
 ---
 
 # makesth — Discord 양방향 요약 · 리서치 · 스레드 정리 스킬
@@ -43,6 +44,14 @@ description: >-
    - `#파일공유📁`나 스레드에 `.hwp`, `.hwpx`, `.docx`, `.pdf`, `.csv`, `.md`, `.txt`, `.json` 문서나 `.png`/`.jpg`/`.webp`/`.gif` 이미지가 올라와 있으면 "열 수 없다"고 하지 말고 **`read_attachment`**로 본문 텍스트나 이미지를 직접 읽어 분석한다. (URL 정책 차단을 피하기 위해 `attachment_url` 대신 `channel` + `filename`(또는 `message_id`)로 호출하는 방식을 우선 사용한다.)
 
 ## 표준 실행 파이프라인
+
+### 프로젝트 카테고리 및 채널 구성
+
+1. 공간 구성을 요청받으면 `list_channels`로 서버 관례와 기존 구조를 확인한다. `check_permissions`로 봇의 권한을 확인한다. 관리 도구가 안 보이면 원격 관리자 인증과 도구 목록 갱신 여부를 안내한다. 키를 채팅에 요청하지 않는다.
+2. 카테고리는 `create_category`, 기존 카테고리의 텍스트 채널은 `create_channel`, 여러 채널과 카테고리는 `create_workspace(category, channels, dry_run=true)`로 미리 본다. 카테고리와 각 채널은 이모지를 포함한 정확한 이름을 쓴다. 하위 채널의 공백은 하이픈으로 정규화된다.
+3. 사용자가 생성을 요청한 범위에서만 `dry_run=false`로 실행한다. 미리보기·업데이트·검토 요청만으로는 생성하지 않는다. 역할, 권한, 이름 변경 또는 삭제는 이 절차에서 수행하지 않는다.
+4. `completed`에서 생성·재사용 항목과 소속, 링크를 확인한다. `partial`이나 응답 유실 시 목록을 다시 읽고 같은 요청을 미리 본다. 이미 존재하는 항목은 유지하고 남은 항목만 진행한다. 이름이 모호하면 임의로 대상을 정하지 않는다.
+5. 자료 정리와 게시까지 요청받았을 때 아래 업로드 절차를 적용한다. 생성된 채널 간 안내에는 반환된 `mention`을 사용한다. 사용자 계정 정보, 토큰, 개인 연락처를 게시하지 않는다.
 
 ### 워크플로 A: 현재 채팅 내용 → 디스코드 요약 업로드
 사용 예: `@makesth 디스코드 <2027 고용패널조사 학술대회> <봇> 폴더에 해당 채팅 내용 요약해줘`

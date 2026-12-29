@@ -4,6 +4,9 @@
 env.local
 *.local.env
 !.env.example
+.wrangler/
+.dev.vars
+.dev.vars.*
 
 # Python
 __pycache__/

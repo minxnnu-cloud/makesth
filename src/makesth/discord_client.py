@@ -86,6 +86,7 @@ class DiscordClient:
             "Accept": "application/json",
         }
         self._ssl_ctx = ssl.create_default_context()
+        self._prefer_curl_for_creation = False
 
     def _curl_http(
         self,
@@ -176,6 +177,10 @@ class DiscordClient:
             body = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
 
+        creating = method == "POST" and path == f"/guilds/{self.settings.guild_id}/channels"
+        if creating and self._prefer_curl_for_creation:
+            return self._curl_http(method, url, headers, body)
+
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=self.settings.api_timeout, context=self._ssl_ctx) as resp:
@@ -183,8 +188,14 @@ class DiscordClient:
         except urllib.error.HTTPError as err:
             return err.code, err.read()
         except (urllib.error.URLError, OSError):
+            # A lost response can still mean the channel was created. Never replay this POST.
+            if creating:
+                raise
             # Fallback to OS curl (Windows Schannel TLS) when Python OpenSSL hits WinError 10035
-            return self._curl_http(method, url, headers, body)
+            result = self._curl_http(method, url, headers, body)
+            if method == "GET":
+                self._prefer_curl_for_creation = True
+            return result
 
     async def _request(
         self,
@@ -234,6 +245,22 @@ class DiscordClient:
     async def get_guild_channels(self) -> list[dict[str, Any]]:
         """Fetch all categories and channels in the configured guild."""
         return await self._request("GET", f"/guilds/{self.settings.guild_id}/channels")
+
+    async def get_current_user(self) -> dict[str, Any]:
+        return await self._request("GET", "/users/@me")
+
+    async def get_guild_member(self, user_id: str) -> dict[str, Any]:
+        return await self._request("GET", f"/guilds/{self.settings.guild_id}/members/{user_id}")
+
+    async def get_guild_roles(self) -> list[dict[str, Any]]:
+        return await self._request("GET", f"/guilds/{self.settings.guild_id}/roles")
+
+    async def create_guild_channel(self, name: str, parent_id: str | None = None) -> dict[str, Any]:
+        """Create a root category, or a text channel under a specified category."""
+        payload: dict[str, Any] = {"name": name, "type": CHANNEL_TYPE_GUILD_CATEGORY}
+        if parent_id is not None:
+            payload.update(type=CHANNEL_TYPE_GUILD_TEXT, parent_id=parent_id)
+        return await self._request("POST", f"/guilds/{self.settings.guild_id}/channels", json_body=payload)
 
     async def get_active_guild_threads(self) -> list[dict[str, Any]]:
         """Fetch all active threads across the configured guild."""

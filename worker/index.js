@@ -10,7 +10,10 @@
  * Optional:
  *   - MAKESTH_BOT_LABEL (Text, default: "makesth · AI Research & Summary")
  *   - MAKESTH_API_KEY   (Secret, optional Bearer token or ?key= guard)
+ *   - MAKESTH_ADMIN_KEY (separate Secret, Bearer only, required for workspace tools)
  */
+
+import { workspaceTools, runWorkspace } from "./workspace.mjs";
 
 const DISCORD_API_BASE = "https://discord.com/api/v10";
 const CHANNEL_TYPE_CATEGORY = 4;
@@ -1098,7 +1101,7 @@ async function discordRequest(env, method, path, { jsonBody, attachment, attachm
     }
     if (!resp.ok) {
       const text = await resp.text();
-      throw new Error(`Discord API error (${resp.status}): ${text}`);
+      throw Object.assign(new Error(`Discord API error (${resp.status}): ${text}`), { status: resp.status });
     }
     if (resp.status === 204) return null;
     return resp.json();
@@ -1392,6 +1395,15 @@ const TOOLS = [
 ];
 
 // ---------------- Tool Execution ----------------
+
+// Thread management must never accept a category, a regular channel, or a sibling's thread.
+async function readChildThread(env, channel, threadId) {
+  const id = String(threadId).trim();
+  if (!/^\d{1,20}$/.test(id)) return null;
+  const row = await discordRequest(env, "GET", `/channels/${id}`);
+  return row?.id === id && [10, 11, 12].includes(row.type) &&
+    row.parent_id === channel.id && (!row.guild_id || row.guild_id === env.DISCORD_GUILD_ID) ? row : null;
+}
 
 async function executeTool(env, name, args = {}) {
   const botLabel = env.MAKESTH_BOT_LABEL || "makesth · AI Research & Summary";
@@ -1699,7 +1711,8 @@ async function executeTool(env, name, args = {}) {
     if (args.target_type === "thread") {
       let targetThread = null;
       if (args.thread_id && String(args.thread_id).trim()) {
-        targetThread = await discordRequest(env, "GET", `/channels/${String(args.thread_id).trim()}`);
+        targetThread = await readChildThread(env, res.channel, args.thread_id);
+        if (!targetThread) return { ok: false, status: "invalid_target", error: "지정한 채널의 스레드만 삭제할 수 있어요." };
       } else if (args.thread_name && String(args.thread_name).trim()) {
         const { all } = await listChannelThreads(env, res.channel.id);
         const tRes = resolveNamedItem(args.thread_name, all);
@@ -1779,6 +1792,7 @@ async function executeTool(env, name, args = {}) {
         targetPath += ` > 🧵 ${tRes.matched.name}`;
       }
       const msgId = String(args.message_id).trim();
+      if (!/^\d{1,20}$/.test(msgId)) return { ok: false, status: "invalid_target", error: "올바른 메시지 ID가 필요해요." };
       const preview = { target_type: "message", target: targetPath, message_id: msgId };
       const tokenKey = `message:${destId}:${msgId}`;
       const tokenOk = confirmed && (await verifyDeleteToken(env, tokenKey, args.confirmation_token));
@@ -1812,7 +1826,9 @@ async function executeTool(env, name, args = {}) {
     let targetPath = `${res.channel.category_name} / #${res.channel.name}`;
 
     if (args.thread_id && String(args.thread_id).trim()) {
-      destId = String(args.thread_id).trim();
+      const targetThread = await readChildThread(env, res.channel, args.thread_id);
+      if (!targetThread) return { ok: false, status: "invalid_target", error: "지정한 채널의 스레드만 수정할 수 있어요." };
+      destId = targetThread.id;
       targetPath += ` > 🧵 ${destId}`;
     } else if (args.thread_name && String(args.thread_name).trim()) {
       const { all } = await listChannelThreads(env, res.channel.id);
@@ -1831,11 +1847,17 @@ async function executeTool(env, name, args = {}) {
 
     const hasContent = args.new_content !== undefined && args.new_content !== null && String(args.new_content).trim() !== "";
     const hasRename = Boolean(args.new_thread_name && String(args.new_thread_name).trim());
+    if (hasRename && destId === res.channel.id) {
+      return { ok: false, status: "invalid_target", error: "이름을 바꿀 스레드를 지정해 주세요." };
+    }
     if (!hasContent && !hasRename) {
       return { ok: false, status: "nothing_to_edit", error: "new_content 또는 new_thread_name 중 하나 이상을 입력해 주세요." };
     }
     if (hasContent && (!args.message_id || !String(args.message_id).trim())) {
       return { ok: false, status: "missing_message_id", error: "메시지를 수정하려면 message_id가 필요합니다." };
+    }
+    if (hasContent && !/^\d{1,20}$/.test(String(args.message_id).trim())) {
+      return { ok: false, status: "invalid_target", error: "올바른 메시지 ID가 필요해요." };
     }
 
     const nextContent = hasContent ? truncate(String(args.new_content).trim(), MAX_MESSAGE_CONTENT) : null;
@@ -2030,6 +2052,12 @@ function checkAuth(request, env) {
   return url.searchParams.get("key") === env.MAKESTH_API_KEY;
 }
 
+function isWorkspaceAdmin(request, env) {
+  const key = env.MAKESTH_ADMIN_KEY;
+  return typeof key === "string" && !!key.trim() && key !== env.MAKESTH_API_KEY &&
+    request.headers.get("Authorization") === `Bearer ${key}`;
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
@@ -2050,7 +2078,8 @@ export default {
       return jsonResponse({ error: "Not found. Use POST /mcp" }, 404);
     }
 
-    if (!checkAuth(request, env)) {
+    const admin = isWorkspaceAdmin(request, env);
+    if (!admin && !checkAuth(request, env)) {
       return jsonResponse({ error: "Unauthorized" }, 401);
     }
 
@@ -2079,7 +2108,7 @@ export default {
           result: {
             protocolVersion: params?.protocolVersion || "2025-03-26",
             capabilities: { tools: {} },
-            serverInfo: { name: "makesth", version: "0.2.0" },
+            serverInfo: { name: "makesth", version: "0.3.0" },
           },
         });
       }
@@ -2089,10 +2118,19 @@ export default {
       }
 
       if (method === "tools/list") {
-        return jsonResponse({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
+        return jsonResponse({ jsonrpc: "2.0", id, result: { tools: admin ? [...TOOLS, ...workspaceTools] : TOOLS } });
       }
 
       if (method === "tools/call") {
+        if (workspaceTools.some(t => t.name === params?.name)) {
+          if (!admin) return jsonResponse({ error: "Workspace administrator credentials required" }, 403);
+          const args = params?.arguments ?? {};
+          const data = await runWorkspace(env, params.name, args, discordRequest);
+          return jsonResponse({
+            jsonrpc: "2.0", id,
+            result: { isError: !data.ok, content: [{ type: "text", text: JSON.stringify(data) }] },
+          });
+        }
         const urlUser = url.searchParams.get("user") || request.headers.get("X-Makesth-User") || "";
         const callArgs = { ...(params?.arguments || {}) };
         // Priority: 1) real ?user=<name> in URL -> 2) AI-provided real author_name -> 3) AI app name (origin_ai)
