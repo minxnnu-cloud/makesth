@@ -42,6 +42,12 @@ description: >-
    - **삭제 2단계 승인 강제 (항상 허용 상태여도 필수)**: `delete_target`은 파괴적 작업(`destructiveHint: true`)이다. 절대 한 턴에 미리보기와 삭제를 연달아 실행하지 않는다. ① 먼저 `confirm=false`로 대상과 1회용 `confirmation_token`을 받아온 뒤, ② **채팅에서 사용자에게 정확한 삭제 대상을 보여주고 승인 답장(`응`/`삭제해줘`)을 받은 다음 턴에만** `confirm=true` + `confirmation_token`으로 삭제를 실행한다.
 8. **디스코드 첨부 문서·이미지 직접 읽기 (`read_attachment`)**
    - `#파일공유📁`나 스레드에 `.hwp`, `.hwpx`, `.docx`, `.pdf`, `.csv`, `.md`, `.txt`, `.json` 문서나 `.png`/`.jpg`/`.webp`/`.gif` 이미지가 올라와 있으면 "열 수 없다"고 하지 말고 **`read_attachment`**로 본문 텍스트나 이미지를 직접 읽어 분석한다. (URL 정책 차단을 피하기 위해 `attachment_url` 대신 `channel` + `filename`(또는 `message_id`)로 호출하는 방식을 우선 사용한다.)
+9. **대량 채팅 읽기 · 워크스페이스 증분 캐시 & 인지 스키마 경로최적화 (`read_messages` v2)**
+   - 100개 이상의 긴 채널·스레드를 읽을 때는 `read_messages(..., limit=500~1000, compact=true, skip_noise=true)`로 토큰을 60~70% 절약해 가져온다. (더 과거 대화가 필요하면 `before_message_id=oldest_message_id`로 이어 읽는다.)
+   - 로컬/워크스페이스 파일 접근이 가능한 환경에서는 읽은 대화를 매번 다시 통째로 불러오지 말고 아래 3단계 **토큰 절약 + 경로최적화 프로세스**를 적용한다 (상세 템플릿: `references/workspace_token_schema_process.md`):
+     1. **증분 캐시 (Delta Sync)**: `.makesth_cache/raw/<채널>_<스레드>.txt`에 압축 로그와 `newest_message_id`를 저장해 두고, 다음번에는 **`after_message_id=<저장된 ID>`**로 새 메시지만 추가 동기화한다.
+     2. **인지 스키마 증류**: 원문 로그를 `.makesth_cache/schemas/<채널>_<스레드>.schema.md`로 1회 압축한다 (`배경·전제 → 핵심 논리 흐름 → 합의된 결정 → 열린 논점 → 근거·첨부·message_id 인덱스`).
+     3. **경로 최적화 (Schema-First Lookup)**: 후속 질문·분석·작성 시에는 원문 대신 **`.schema.md`(~1,000토큰)를 먼저 읽어 전체 맥락과 탐색 경로를 잡은 뒤**, 세부 확인이 꼭 필요한 구간만 해당 `message_id` 범위나 `read_attachment`로 핀포인트 조회한다.
 
 ## 표준 실행 파이프라인
 

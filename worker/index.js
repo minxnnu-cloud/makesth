@@ -1195,14 +1195,19 @@ const TOOLS = [
   },
   {
     name: "read_messages",
-    description: "Read recent messages from a Discord channel or a named thread inside it.",
+    description:
+      "Read messages from a Discord channel or thread with auto-pagination (up to 1,000 messages per call), incremental Delta Sync (`after_message_id`), older-history cursor (`before_message_id`), and token-saving `compact=true` / `skip_noise=true` modes. Returns `oldest_message_id` and `newest_message_id` so agents can cache raw chats in workspace and distill a lightweight Schema Index for route-optimized follow-ups.",
     inputSchema: {
       type: "object",
       properties: {
         category: { type: "string", description: "Optional Discord category name" },
         channel: { type: "string", description: "Discord channel name (e.g. '자료실', '토론')" },
         thread_name: { type: "string", description: "Optional thread name inside the channel" },
-        limit: { type: "integer", minimum: 1, maximum: 100, default: 50 },
+        limit: { type: "integer", minimum: 1, maximum: 1000, default: 50, description: "Total messages to fetch (auto-paginated in 100-message batches up to 1,000)" },
+        before_message_id: { type: "string", description: "Fetch messages older than this message ID (use previous `oldest_message_id` to paginate further back)" },
+        after_message_id: { type: "string", description: "Delta Sync: fetch only messages newer than this message ID (use cached `newest_message_id` to save tokens)" },
+        compact: { type: "boolean", default: false, description: "If true, returns a token-saving compact transcript (`[MM-DD HH:MM] author (id): text`) instead of verbose JSON objects (~60-70% fewer tokens)" },
+        skip_noise: { type: "boolean", default: false, description: "If true, skips short filler/reaction-only messages (e.g. 'ㅋㅋ', 'ㅇㅇ', emoji-only) that have no attachments" },
       },
       required: ["channel"],
     },
@@ -1468,16 +1473,95 @@ async function executeTool(env, name, args = {}) {
       targetLabel += ` > 🧵 ${tRes.matched.name}`;
     }
 
-    const limit = Math.min(Math.max(Number(args.limit || 50), 1), 100);
-    const rawMsgs = await discordRequest(env, "GET", `/channels/${targetId}/messages?limit=${limit}`);
-    const messages = rawMsgs.reverse().map((m) => ({
-      id: m.id,
-      author: m.author?.global_name || m.author?.username || "unknown",
-      timestamp: m.timestamp,
-      content: m.content || "",
-      attachments: (m.attachments || []).map((a) => ({ filename: a.filename, url: a.url })),
-    }));
-    return { ok: true, target: targetLabel, message_count: messages.length, messages };
+    const totalLimit = Math.min(Math.max(Number(args.limit || 50), 1), 1000);
+    const beforeArg = args.before_message_id ? String(args.before_message_id).trim() : "";
+    const afterArg = args.after_message_id ? String(args.after_message_id).trim() : "";
+    const compact = Boolean(args.compact);
+    const skipNoise = Boolean(args.skip_noise);
+
+    const collected = [];
+    let cursorBefore = beforeArg;
+    let cursorAfter = afterArg;
+    let hasMore = false;
+    const maxPages = Math.ceil(totalLimit / 100);
+
+    for (let page = 0; page < maxPages && collected.length < totalLimit; page++) {
+      const batchSize = Math.min(100, totalLimit - collected.length);
+      const qs = new URLSearchParams({ limit: String(batchSize) });
+      if (cursorAfter) qs.set("after", cursorAfter);
+      else if (cursorBefore) qs.set("before", cursorBefore);
+
+      const batch = await discordRequest(env, "GET", `/channels/${targetId}/messages?${qs.toString()}`);
+      if (!Array.isArray(batch) || !batch.length) {
+        hasMore = false;
+        break;
+      }
+      collected.push(...batch);
+      if (batch.length < batchSize) {
+        hasMore = false;
+        break;
+      }
+      hasMore = true;
+      if (cursorAfter) {
+        cursorAfter = batch[0].id;
+      } else {
+        cursorBefore = batch[batch.length - 1].id;
+      }
+    }
+
+    const byId = new Map();
+    for (const m of collected) byId.set(m.id, m);
+    const chronological = [...byId.values()].sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : BigInt(a.id) > BigInt(b.id) ? 1 : 0));
+
+    const NOISE_RE = /^[\sㅋㅎㅇㄱㄴㄷㄹㅁㅂㅅㅈㅊㅌㅍㅠㅜㅡ!?.~^,;:'"()\[\]{}<>👍👌🙏🔥❤️😂🤣👏🙌✅✨🎉]+$/u;
+    let filteredNoiseCount = 0;
+    const normalized = [];
+    for (const m of chronological) {
+      const text = (m.content || "").trim();
+      const atts = (m.attachments || []).map((a) => ({ filename: a.filename, url: a.url }));
+      if (skipNoise && !atts.length && (!text || (text.length <= 6 && NOISE_RE.test(text)))) {
+        filteredNoiseCount++;
+        continue;
+      }
+      normalized.push({
+        id: m.id,
+        author: m.author?.global_name || m.author?.username || "unknown",
+        timestamp: m.timestamp,
+        content: m.content || "",
+        attachments: atts,
+      });
+    }
+
+    const oldestId = chronological.length ? chronological[0].id : null;
+    const newestId = chronological.length ? chronological[chronological.length - 1].id : null;
+    const baseMeta = {
+      ok: true,
+      target: targetLabel,
+      target_id: targetId,
+      target_mention: `<#${targetId}>`,
+      fetched_count: chronological.length,
+      message_count: normalized.length,
+      filtered_noise_count: filteredNoiseCount,
+      oldest_message_id: oldestId,
+      newest_message_id: newestId,
+      has_more: hasMore,
+    };
+
+    if (compact) {
+      const lines = normalized.map((m) => {
+        const ts = m.timestamp ? m.timestamp.slice(5, 16).replace("T", " ") : "";
+        const attTag = m.attachments.length ? ` [📎 ${m.attachments.map((a) => a.filename).join(", ")}]` : "";
+        const body = m.content.replace(/\s*\n\s*/g, " ⏎ ").trim();
+        return `[${ts}] ${m.author} (${m.id}): ${body}${attTag}`;
+      });
+      return {
+        ...baseMeta,
+        format: "compact",
+        transcript: lines.join("\n"),
+      };
+    }
+
+    return { ...baseMeta, format: "json", messages: normalized };
   }
 
   if (name === "create_thread") {
