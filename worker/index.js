@@ -220,6 +220,173 @@ function formatPromptBlock(userPrompt) {
   return "`<prompt>`\n" + quoted;
 }
 
+// ---------------- Discord-Safe LaTeX Math Sanitizer ----------------
+
+const LATEX_SYMBOLS = [
+  [/\\alpha\b/g, "α"], [/\\beta\b/g, "β"], [/\\gamma\b/g, "γ"], [/\\Gamma\b/g, "Γ"],
+  [/\\delta\b/g, "δ"], [/\\Delta\b/g, "Δ"], [/\\varepsilon\b|\\epsilon\b/g, "ε"],
+  [/\\zeta\b/g, "ζ"], [/\\eta\b/g, "η"], [/\\theta\b|\\vartheta\b/g, "θ"], [/\\Theta\b/g, "Θ"],
+  [/\\iota\b/g, "ι"], [/\\kappa\b/g, "κ"], [/\\lambda\b/g, "λ"], [/\\Lambda\b/g, "Λ"],
+  [/\\mu\b/g, "μ"], [/\\nu\b/g, "ν"], [/\\xi\b/g, "ξ"], [/\\Xi\b/g, "Ξ"],
+  [/\\pi\b/g, "π"], [/\\Pi\b/g, "Π"], [/\\rho\b|\\varrho\b/g, "ρ"],
+  [/\\sigma\b|\\varsigma\b/g, "σ"], [/\\Sigma\b/g, "Σ"], [/\\tau\b/g, "τ"],
+  [/\\phi\b|\\varphi\b/g, "φ"], [/\\Phi\b/g, "Φ"], [/\\chi\b/g, "χ"],
+  [/\\psi\b/g, "ψ"], [/\\Psi\b/g, "Ψ"], [/\\omega\b/g, "ω"], [/\\Omega\b/g, "Ω"],
+  [/\\times\b/g, "×"], [/\\cdot\b/g, "·"], [/\\pm\b/g, "±"], [/\\mp\b/g, "∓"],
+  [/\\div\b/g, "÷"], [/\\leq\b|\\le\b/g, "≤"], [/\\geq\b|\\ge\b/g, "≥"],
+  [/\\neq\b|\\ne\b/g, "≠"], [/\\approx\b/g, "≈"], [/\\equiv\b/g, "≡"],
+  [/\\sim\b/g, "~"], [/\\propto\b/g, "∝"], [/\\infty\b/g, "∞"],
+  [/\\partial\b/g, "∂"], [/\\nabla\b/g, "∇"], [/\\sum\b/g, "∑"], [/\\prod\b/g, "∏"],
+  [/\\int\b/g, "∫"], [/\\in\b/g, "∈"], [/\\notin\b/g, "∉"],
+  [/\\subseteq\b/g, "⊆"], [/\\subset\b/g, "⊂"], [/\\supseteq\b/g, "⊇"], [/\\supset\b/g, "⊃"],
+  [/\\cup\b/g, "∪"], [/\\cap\b/g, "∩"], [/\\emptyset\b|\\varnothing\b/g, "∅"],
+  [/\\forall\b/g, "∀"], [/\\exists\b/g, "∃"], [/\\neg\b|\\lnot\b/g, "¬"],
+  [/\\land\b/g, "∧"], [/\\lor\b/g, "∨"], [/\\Rightarrow\b|\\implies\b/g, "⇒"],
+  [/\\Leftarrow\b/g, "⇐"], [/\\Leftrightarrow\b|\\iff\b/g, "⇔"],
+  [/\\rightarrow\b|\\to\b/g, "→"], [/\\leftarrow\b/g, "←"], [/\\leftrightarrow\b/g, "↔"],
+  [/\\dots\b|\\ldots\b|\\cdots\b/g, "…"], [/\\ast\b/g, "∗"],
+  [/\\mathbb\{E\}/g, "𝔼"], [/\\mathbb\{R\}/g, "ℝ"], [/\\mathbb\{N\}/g, "ℕ"],
+  [/\\mathbb\{Z\}/g, "ℤ"], [/\\mathbb\{P\}/g, "ℙ"],
+];
+
+const UNICODE_SUB = {
+  "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄",
+  "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉",
+  "+": "₊", "-": "₋", "=": "₌", "(": "₍", ")": "₎",
+  a: "ₐ", e: "ₑ", h: "ₕ", i: "ᵢ", j: "ⱼ", k: "ₖ", l: "ₗ",
+  m: "ₘ", n: "ₙ", o: "ₒ", p: "ₚ", r: "ᵣ", s: "ₛ", t: "ₜ", u: "ᵤ", v: "ᵥ", x: "ₓ",
+};
+
+const UNICODE_SUP = {
+  "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
+  "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹",
+  "+": "⁺", "-": "⁻", "=": "⁼", "(": "⁽", ")": "⁾",
+  i: "ⁱ", n: "ⁿ", "*": "∗",
+};
+
+function toUnicodeScript(str, table) {
+  let out = "";
+  for (const ch of str) {
+    if (!table[ch]) return null;
+    out += table[ch];
+  }
+  return out;
+}
+
+function convertLatexExpr(expr, isDisplay = false) {
+  let s = String(expr || "").trim();
+  if (!s) return "";
+
+  // Strip sizing & spacing commands
+  s = s
+    .replace(/\\(?:left|right|big|Big|bigg|Bigg)\b/g, "")
+    .replace(/\\(?:qquad|quad)\b/g, " ")
+    .replace(/\\[,;:! ]/g, " ");
+
+  // Unwrap \text{...}, \mathrm{...}, \mathbf{...}, \mathcal{...}, \operatorname{...}
+  for (let i = 0; i < 4; i++) {
+    const next = s.replace(/\\(?:text|mathrm|mathbf|mathit|mathsf|mathcal|operatorname)\{([^{}]*)\}/g, "$1");
+    if (next === s) break;
+    s = next;
+  }
+
+  // Convert \frac{a}{b} (supports simple nested fractions)
+  for (let i = 0; i < 4; i++) {
+    const next = s.replace(/\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}/g, (_, num, den) => {
+      const n = num.trim();
+      const d = den.trim();
+      const simpleN = /^[A-Za-z0-9α-ωΑ-Ω]+$/.test(n);
+      const simpleD = /^[A-Za-z0-9α-ωΑ-Ω]+$/.test(d);
+      return simpleN && simpleD ? `(${n}/${d})` : `(${n})/(${d})`;
+    });
+    if (next === s) break;
+    s = next;
+  }
+
+  // Convert \sqrt{x}
+  s = s.replace(/\\sqrt\{([^{}]+)\}/g, "√($1)");
+
+  // Replace Greek letters & math operators
+  for (const [re, rep] of LATEX_SYMBOLS) {
+    s = s.replace(re, rep);
+  }
+
+  // Convert _{...} and _x subscripts
+  s = s.replace(/_\{([^{}]+)\}/g, (_, inner) => {
+    const clean = inner.trim();
+    const uni = toUnicodeScript(clean, UNICODE_SUB);
+    if (uni) return uni;
+    return isDisplay ? `_${clean}` : `\\_${clean}`;
+  });
+  s = s.replace(/_([A-Za-z0-9])/g, (_, ch) => {
+    if (UNICODE_SUB[ch]) return UNICODE_SUB[ch];
+    return isDisplay ? `_${ch}` : `\\_${ch}`;
+  });
+
+  // Convert ^{...} and ^x superscripts
+  s = s.replace(/\^\{([^{}]+)\}/g, (_, inner) => {
+    const clean = inner.trim();
+    const uni = toUnicodeScript(clean, UNICODE_SUP);
+    if (uni) return uni;
+    return `^(${clean})`;
+  });
+  s = s.replace(/\^([A-Za-z0-9*])/g, (_, ch) => {
+    if (UNICODE_SUP[ch]) return UNICODE_SUP[ch];
+    return `^${ch}`;
+  });
+
+  // Clean remaining braces & stray whitespace
+  s = s.replace(/[{}]/g, "").replace(/\s{2,}/g, " ").trim();
+
+  // Prevent Discord Markdown italics/bold on remaining * or _ in inline text
+  if (!isDisplay) {
+    s = s.replace(/\*/g, "∗");
+  }
+  return s;
+}
+
+function sanitizeDiscordMath(text) {
+  const raw = String(text ?? "");
+  if (!raw || (!raw.includes("$") && !raw.includes("\\(") && !raw.includes("\\["))) {
+    return raw;
+  }
+
+  // Protect fenced code blocks and inline code spans
+  const saved = [];
+  let work = raw.replace(/```[\s\S]*?```|`[^`\n]+`/g, (m) => {
+    const idx = saved.length;
+    saved.push(m);
+    return `\uE000CODE${idx}\uE001`;
+  });
+
+  // Display math: $$...$$ and \[...\]
+  work = work.replace(/\$\$([\s\S]+?)\$\$/g, (_, inner) => {
+    const conv = convertLatexExpr(inner, true);
+    return conv ? `\`${conv}\`` : "";
+  });
+  work = work.replace(/\\\[([\s\S]+?)\\\]/g, (_, inner) => {
+    const conv = convertLatexExpr(inner, true);
+    return conv ? `\`${conv}\`` : "";
+  });
+
+  // Inline math: $...$ (skip pure currency like $100 or $19.99) and \(...\)
+  work = work.replace(/\$(?!\s)([^$\n]+?)(?<!\s)\$/g, (full, inner) => {
+    if (/^\d+(?:[.,]\d+)?(?:\s*(?:억|만|천|원|달러|USD|KRW|%|M|B|K))?$/i.test(inner.trim())) {
+      return full;
+    }
+    const conv = convertLatexExpr(inner, false);
+    return conv || full;
+  });
+  work = work.replace(/\\\((.+?)\\\)/g, (_, inner) => {
+    const conv = convertLatexExpr(inner, false);
+    return conv;
+  });
+
+  // Restore protected code spans
+  work = work.replace(/\uE000CODE(\d+)\uE001/g, (_, idx) => saved[Number(idx)] ?? "");
+  return work;
+}
+
 function buildMarkdownMessages(args, targetPath) {
   const origin = args.origin_ai || "Gemini";
   const cleanAuthor = isPlaceholderAuthor(args.author_name) ? origin : String(args.author_name).trim();
@@ -230,11 +397,11 @@ function buildMarkdownMessages(args, targetPath) {
   if (args.body_markdown && String(args.body_markdown).trim()) {
     const parts = [];
     if (promptBlock) parts.push(promptBlock);
-    parts.push(String(args.body_markdown).trim());
+    parts.push(sanitizeDiscordMath(String(args.body_markdown).trim()));
     if (Array.isArray(args.sources) && args.sources.length) {
       const lines = args.sources.map((s, i) => {
         const safeTitle = String(s.title || "출처").replace(/\[/g, "(").replace(/\]/g, ")");
-        const note = s.note ? ` — ${s.note}` : "";
+        const note = s.note ? ` — ${sanitizeDiscordMath(s.note)}` : "";
         return `${i + 1}. [${safeTitle}](<${s.url}>)${note}`;
       });
       parts.push("### 📚 원본 출처\n" + lines.join("\n"));
@@ -247,21 +414,21 @@ function buildMarkdownMessages(args, targetPath) {
   const badge = THEME_BADGES[args.theme] || "📝 요약";
   const parts = [];
   if (promptBlock) parts.push(promptBlock);
-  parts.push(`## ${badge} | ${args.title}`, `> ${String(args.tldr || "").trim()}`);
+  parts.push(`## ${badge} | ${sanitizeDiscordMath(args.title)}`, `> ${sanitizeDiscordMath(String(args.tldr || "").trim())}`);
 
   if (Array.isArray(args.key_points) && args.key_points.length) {
-    parts.push("### 📌 핵심 포인트\n" + args.key_points.map((x) => `- ${String(x).trim()}`).join("\n"));
+    parts.push("### 📌 핵심 포인트\n" + args.key_points.map((x) => `- ${sanitizeDiscordMath(String(x).trim())}`).join("\n"));
   }
   if (Array.isArray(args.decisions) && args.decisions.length) {
-    parts.push("### 🎯 결정 사항\n" + args.decisions.map((x) => `- ${String(x).trim()}`).join("\n"));
+    parts.push("### 🎯 결정 사항\n" + args.decisions.map((x) => `- ${sanitizeDiscordMath(String(x).trim())}`).join("\n"));
   }
   if (Array.isArray(args.action_items) && args.action_items.length) {
-    parts.push("### ✅ 다음 할 일\n" + args.action_items.map((x) => `- [ ] ${String(x).trim()}`).join("\n"));
+    parts.push("### ✅ 다음 할 일\n" + args.action_items.map((x) => `- [ ] ${sanitizeDiscordMath(String(x).trim())}`).join("\n"));
   }
   if (Array.isArray(args.sources) && args.sources.length) {
     const lines = args.sources.map((s, i) => {
       const safeTitle = String(s.title || "출처").replace(/\[/g, "(").replace(/\]/g, ")");
-      const note = s.note ? ` — ${s.note}` : "";
+      const note = s.note ? ` — ${sanitizeDiscordMath(s.note)}` : "";
       return `${i + 1}. [${safeTitle}](<${s.url}>)${note}`;
     });
     parts.push("### 📚 원본 출처\n" + lines.join("\n"));
@@ -280,14 +447,15 @@ function buildAnchorEmbed(args, botLabel, targetPath) {
   if (args.sources?.length) meta.push(`출처 ${args.sources.length}건`);
   const metaLine = meta.length ? meta.join(" · ") : "상세 내용은 스레드 확인";
 
-  const previewText =
+  const previewText = sanitizeDiscordMath(
     (args.tldr && String(args.tldr).trim()) ||
-    String(args.body_markdown || "").trim().split("\n").find((l) => l.trim()) ||
-    args.title;
+      String(args.body_markdown || "").trim().split("\n").find((l) => l.trim()) ||
+      args.title
+  );
 
   return {
     author: { name: truncate(`${botLabel} · ${badge}`, 256) },
-    title: truncate(args.title, 256),
+    title: truncate(sanitizeDiscordMath(args.title), 256),
     description: truncate(`> ${previewText}\n\n🧵 **상세 정리 및 출처는 아래 스레드에서 확인하세요.**`, 4096),
     color,
     footer: { text: truncate(`${metaLine}  |  ${args.origin_ai || "Gemini"}  |  ${targetPath}`, 2048) },
@@ -1748,7 +1916,7 @@ async function executeTool(env, name, args = {}) {
     const parts = [];
     const promptBlock = formatPromptBlock(args.user_prompt);
     if (promptBlock) parts.push(promptBlock);
-    if (args.caption && String(args.caption).trim()) parts.push(String(args.caption).trim());
+    if (args.caption && String(args.caption).trim()) parts.push(sanitizeDiscordMath(String(args.caption).trim()));
     parts.push(`-# 📎 파일 공유 · ✍️ 작성자 : ${cleanAuthor} · AI: ${origin} · ${targetPath}`);
     const content = truncate(parts.join("\n\n"), MAX_MESSAGE_CONTENT);
 
@@ -1944,7 +2112,7 @@ async function executeTool(env, name, args = {}) {
       return { ok: false, status: "invalid_target", error: "올바른 메시지 ID가 필요해요." };
     }
 
-    const nextContent = hasContent ? truncate(String(args.new_content).trim(), MAX_MESSAGE_CONTENT) : null;
+    const nextContent = hasContent ? truncate(sanitizeDiscordMath(String(args.new_content).trim()), MAX_MESSAGE_CONTENT) : null;
     const nextThreadName = hasRename ? truncate(String(args.new_thread_name).trim(), 100) : null;
 
     if (args.dry_run) {
